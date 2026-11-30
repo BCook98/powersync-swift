@@ -136,6 +136,9 @@ final class PowerSyncDatabaseImpl: PowerSyncDatabaseProtocol {
             await group.syncCoordinator.disconnect()
             try await pool.close()
         }
+        // This instance no longer holds the database open, so it stops counting toward the group
+        // that keeps later instances on one sync coordinator. Deallocation releases it otherwise.
+        group.release()
     }
     
     func close(deleteDatabase: Bool) async throws {

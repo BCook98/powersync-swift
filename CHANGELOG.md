@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+* Fix a database group being forgotten while an instance for the same database was still open. The
+  group (and its single sync coordinator) was removed by database name whenever any older instance
+  deallocated, so a third instance opened afterwards could get its own coordinator and run a second
+  sync stream on the same file. Each instance now holds one reference to its group, released when
+  that instance is closed or deallocated (never twice), and the group is forgotten only when its
+  last instance releases it. A closed instance no longer keeps the group alive, so opening a new
+  instance after closing the old one no longer logs the "Multiple PowerSync instances" warning.
+
 ## 1.16.2
 
 * Fix sync stream subscriptions changed while the connection was still being established only
