@@ -29,9 +29,10 @@ public enum SyncStreamEndReason: String, Sendable, CaseIterable {
 
 /// A `/sync/stream` response was established.
 public struct SyncStreamStarted: Sendable, Equatable {
-    /// How many responses of this connection were open when this one was established, itself included.
-    /// Greater than one means an earlier response had not been closed. The earlier ones are closed
-    /// before the next iteration runs.
+    /// How many `/sync/stream` requests were running when this one was established, itself included. With a
+    /// `URLSession` transport this counts the session's running data tasks, so it is greater than one when a
+    /// request survived the explicit close of its iteration, or belongs to another client on the same session.
+    /// With another transport it counts the responses of this connection that were not closed.
     public let openStreams: Int
 
     /// Why the iteration before this one ended, or `nil` for the first iteration of the connection.

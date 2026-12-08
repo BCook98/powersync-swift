@@ -12,6 +12,14 @@ protocol PowerSyncUrlSession: Sendable where Response: AsyncSequence, Response: 
 
     /// Read a full response body.
     func readFully(request: URLRequest) async throws -> (HTTPURLResponse, Data)
+
+    /// How many `/sync/stream` requests are running on this session right now, counted from the transport itself, or
+    /// nil when the transport can't tell.
+    func runningStreamCount() async -> Int?
+}
+
+extension PowerSyncUrlSession {
+    func runningStreamCount() async -> Int? { nil }
 }
 
 
@@ -33,6 +41,15 @@ extension URLSession: PowerSyncUrlSession {
     func readFully(request: URLRequest) async throws -> (HTTPURLResponse, Data) {
         let (data, response) = try await self.data(for: request)
         return (response as! HTTPURLResponse, data)
+    }
+
+    /// A cancelled task is `canceling` as soon as `cancel()` returns, so only requests the session is still serving
+    /// count. A streamed response the reader is not keeping up with is `suspended`, which still holds its connection.
+    func runningStreamCount() async -> Int? {
+        await allTasks.filter { task in
+            (task.state == .running || task.state == .suspended)
+                && task.originalRequest?.url?.path.hasSuffix("/sync/stream") == true
+        }.count
     }
 }
 
@@ -65,10 +82,12 @@ struct HttpClient {
     // Use closures to keep the actual client specialized for the real / mocked url session.
     private let _receiveSyncLines: @Sendable (URLRequest, SyncRequestLoggerConfiguration?, SyncStreamHandle) async throws -> (HTTPURLResponse, SyncLineResponse)
     private let _readFully: @Sendable (URLRequest, SyncRequestLoggerConfiguration?) async throws -> (HTTPURLResponse, Data)
+    private let _runningStreamCount: @Sendable () async -> Int?
 
     fileprivate init<Session: PowerSyncUrlSession>(_ client: SpecializedHttpClient<Session>) {
         _receiveSyncLines = { try await client.receiveSyncLines(request: $0, logger: $1, handle: $2) }
         _readFully = { try await client.readFully(request: $0, logger: $1) }
+        _runningStreamCount = { await client.session.runningStreamCount() }
     }
 
     func receiveSyncLines(request: URLRequest, logger: SyncRequestLoggerConfiguration?, handle: SyncStreamHandle) async throws -> (HTTPURLResponse, SyncLineResponse) {
@@ -76,6 +95,11 @@ struct HttpClient {
     }
     func readFully(request: URLRequest, logger: SyncRequestLoggerConfiguration?) async throws -> (HTTPURLResponse, Data) {
         try await _readFully(request, logger)
+    }
+
+    /// The `/sync/stream` requests the transport is still serving, or nil when it can't count them.
+    func runningStreamCount() async -> Int? {
+        await _runningStreamCount()
     }
 }
 

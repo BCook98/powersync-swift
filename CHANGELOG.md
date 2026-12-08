@@ -13,7 +13,7 @@
   which the first one then overwrote. The orphaned client kept its stream, its retry loop and its CRUD
   upload loop. `connect` now looks again after each suspension.
 * Add `ConnectOptions.diagnosticsObserver` (`SyncDiagnosticsObserver`). It reports closed, payload-free
-  events: a stream was established (with how many responses of the connection were open), why each iteration
+  events: a stream was established (with how many `/sync/stream` requests the `URLSession` was still serving), why each iteration
   ended (`SyncStreamEndReason`), how long a checkpoint request took to apply, and that the client stopped.
 * Fix a database group being forgotten while an instance for the same database was still open. The
   group (and its single sync coordinator) was removed by database name whenever any older instance

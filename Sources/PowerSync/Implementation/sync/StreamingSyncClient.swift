@@ -517,7 +517,9 @@ The next upload iteration will be delayed.
         httpRequest.httpBody = try StreamingSyncClient.jsonEncoder.encode(request)
 
         // A connection has one live response. Anything an earlier iteration left open is closed before this
-        // one asks for its own, and counted so that it shows.
+        // one asks for its own. What the transport is still serving is counted first, so that a request the
+        // transport did not end shows, whatever the handles say.
+        let servingBefore = await httpClient.runningStreamCount() ?? 0
         let superseded = streamLedger.closeAll()
         let handle = SyncStreamHandle()
         iteration.handle = handle
@@ -547,7 +549,11 @@ The next upload iteration will be delayed.
             throw PowerSyncError.operationFailed(message: "POST \(url) failed with status code \(response.statusCode)")
         }
 
-        let openStreams = superseded + streamLedger.register(handle)
+        // Counted by the transport where it can: the requests it is still serving, this one included. Cancelled
+        // requests are no longer served, so a request that survived its handle being closed is what raises it.
+        let registered = superseded + streamLedger.register(handle)
+        let serving = await httpClient.runningStreamCount()
+        let openStreams = max(registered, servingBefore + 1, serving ?? 0)
         options.diagnosticsObserver?.syncStreamStarted(SyncStreamStarted(
             openStreams: openStreams,
             startedAfter: lastIterationEnd.withLock { $0 }
