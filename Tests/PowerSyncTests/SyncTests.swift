@@ -1044,6 +1044,59 @@ class InMemorySyncIntegrationTests {
         }
     }
 
+    /// The app watches queries over a local-only table and synced tables (`UNION ALL`). A checkpoint applied from the
+    /// service, with no local write, must wake them.
+    @Test func watchWakesOnAnAppliedCheckpointWithoutALocalWrite() async throws {
+        let channel = AsyncThrowingChannel<Data, any Error>()
+        let schema = Schema(tables: [
+            Table(name: "users", columns: [.text("name")]),
+            Table(name: "drafts", columns: [.text("state")], localOnly: true),
+        ])
+
+        try await useDatabase(MockHttpSession { _ in channel }, schema: schema) { db in
+            try await db.execute(sql: "INSERT INTO drafts (id, state) VALUES (uuid(), ?)", parameters: ["pending"])
+            let queries: [(name: String, sql: String)] = [
+                ("synced only", "SELECT id || ':' || name FROM users"),
+                ("synced then local-only", "SELECT id || ':' || name FROM users UNION ALL SELECT id || ':' || state FROM drafts"),
+                ("local-only then synced", "SELECT id || ':' || state FROM drafts UNION ALL SELECT id || ':' || name FROM users"),
+            ]
+            let seen = PowerSync.Mutex<[String: [[String]]]>([:])
+            var consumers: [Task<Void, any Error>] = []
+            for query in queries {
+                let changes = try db.watch(sql: query.sql, parameters: []) { try $0.getString(index: 0) }
+                consumers.append(Task {
+                    for try await rows in changes {
+                        seen.withLock { $0[query.name, default: []].append(rows) }
+                    }
+                })
+            }
+            defer { consumers.forEach { $0.cancel() } }
+            try await waitUntil { seen.withLock { $0.values.allSatisfy { $0.count == 1 } && $0.count == 3 } }
+
+            try await db.connect(connector: TestConnector(), options: ConnectOptions(checkpointMode: .requests()))
+            await waitForStatus(db.currentStatus) { $0.connected }
+            try await channel.pushLine(.fullCheckpoint(Checkpoint(
+                last_op_id: "1", buckets: [BucketChecksum(bucket: "a", checksum: 0)]
+            )))
+            try await channel.pushLine(.syncDataBucket(SyncDataBucket(bucket: "a", data: [OplogEntry(
+                checksum: 0, op_id: "1", object_id: "1", object_type: "users", op: .put,
+                data: #"{"id": "test1", "name": "from server"}"#
+            )])))
+            try await channel.pushLine(.checkpointComplete(lastOpId: "1"))
+            try await waitUntilAsync {
+                try await db.getAll("SELECT name FROM users") { try $0.getString(index: 0) } == ["from server"]
+            }
+
+            // No local write follows. Every watch must report the applied row.
+            try await sleepForSeconds(seconds: 2)
+            let result = seen.withLock { $0 }
+            for query in queries {
+                let emissions = result[query.name] ?? []
+                #expect(emissions.last?.contains("1:from server") == true, "\(query.name): \(emissions)")
+            }
+        }
+    }
+
     @Test func requestCheckpointWaitsUntilApplied() async throws {
         let channel = AsyncThrowingChannel<Data, any Error>()
         try await useDatabase(MockHttpSession { request in channel }) { db in
