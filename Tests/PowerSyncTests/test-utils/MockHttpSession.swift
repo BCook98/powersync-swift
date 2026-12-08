@@ -25,23 +25,43 @@ final class MockHttpSession: PowerSyncUrlSession {
     }
     
     init(
+        cooperativeCancellation: Bool = true,
         handleSyncLines: @Sendable @escaping (_ request: URLRequest) async throws -> AsyncThrowingChannel<Data, any Error>,
         checkpointRequestHook: @Sendable @escaping (_ request: MockCheckpointRequest) async throws -> MockCheckpointRequestResponse = { request in
             .checkpointRequestId(request.requestId)
         }
     ) {
+        self.cooperativeCancellation = cooperativeCancellation
         self.handleSyncLines = handleSyncLines
         self.checkpointRequestHook = checkpointRequestHook
     }
 
-    func readStreamed(request: URLRequest) async throws -> (HTTPURLResponse, Response) {
+    /// Responses handed out that the client has neither closed nor seen end. A client that leaves a response behind
+    /// when it starts the next iteration shows up here.
+    private let _openResponses = PowerSync.Mutex(0)
+    var openResponses: Int {
+        _openResponses.withLock { $0 }
+    }
+
+    /// When false, reading a response ignores task cancellation: it ends only when the client closes the response,
+    /// as a transport whose reader is not cancellation aware would.
+    let cooperativeCancellation: Bool
+
+    func readStreamed(request: URLRequest, handle: SyncStreamHandle) async throws -> (HTTPURLResponse, Response) {
         try #require(request.url?.path == "/sync/stream")
         _requestPaths.withLock { $0.append("/sync/stream") }
 
         let channel = try await handleSyncLines(request)
         let response = HTTPURLResponse(url: request.url!, mimeType: "application/x-ndjson", expectedContentLength: 0, textEncodingName: "utf-8")
 
-        return (response, ChunksToBytes(stream: channel))
+        let gate = ReleaseGate()
+        _openResponses.withLock { $0 += 1 }
+        handle.attach { [weak self] in
+            gate.release()
+            self?._openResponses.withLock { $0 -= 1 }
+        }
+
+        return (response, ChunksToBytes(stream: channel, gate: cooperativeCancellation ? nil : gate))
     }
 
     func readFully(request: URLRequest) async throws -> (HTTPURLResponse, Data) {
@@ -102,21 +122,63 @@ enum MockCheckpointRequestResponse: Sendable {
     case statusCode(Int)
 }
 
+/// Suspends readers until released, whatever happens to their task meanwhile.
+final class ReleaseGate: Sendable {
+    private struct State {
+        var released = false
+        var waiters: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private let state = PowerSync.Mutex(State())
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let resumeNow = state.withLock { state in
+                if state.released { return true }
+                state.waiters.append(continuation)
+                return false
+            }
+            if resumeNow {
+                continuation.resume()
+            }
+        }
+    }
+
+    func release() {
+        let waiters = state.withLock { state -> [CheckedContinuation<Void, Never>] in
+            state.released = true
+            defer { state.waiters = [] }
+            return state.waiters
+        }
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+}
+
 /// Flattens a sequence of byte chunks into a sequence of bytes.
 struct ChunksToBytes: AsyncSequence {
     typealias Element = UInt8
     typealias AsyncIterator = Iterator
 
     let stream: AsyncThrowingChannel<Data, any Error>
+    /// Set for a stream that ignores cancellation: it has no data and ends only when the gate is released.
+    var gate: ReleaseGate? = nil
 
     struct Iterator: AsyncIteratorProtocol {
         typealias Element = UInt8
 
         var stream: AsyncThrowingChannel<Data, any Error>.AsyncIterator
+        var gate: ReleaseGate?
         var buffer: Data?
         var offset: Int = 0
 
         mutating func next() async throws -> UInt8? {
+            if let gate {
+                await gate.wait()
+                return nil
+            }
+
             if let buffer {
                 return readFromBuffer(buffer: buffer)
             }
@@ -138,6 +200,6 @@ struct ChunksToBytes: AsyncSequence {
     }
 
     func makeAsyncIterator() -> Iterator {
-        return Iterator(stream: stream.makeAsyncIterator())
+        return Iterator(stream: stream.makeAsyncIterator(), gate: gate)
     }
 }

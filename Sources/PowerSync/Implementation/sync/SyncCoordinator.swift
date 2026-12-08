@@ -14,7 +14,10 @@ actor SyncCoordinator {
     }
 
     func connect(db: PowerSyncDatabaseImpl, connector: PowerSyncBackendConnectorProtocol, options: ConnectOptions, client: HttpClient?) async {
-        if let task = activeSync {
+        // Finishing a task suspends, and an actor lets other connects and disconnects run at every suspension. Look
+        // again after each one: a connect that started its client meanwhile would otherwise be overwritten below,
+        // leaving its client running with nothing referring to it.
+        while let task = activeSync {
             await self.finishSyncTask(task: task)
         }
 

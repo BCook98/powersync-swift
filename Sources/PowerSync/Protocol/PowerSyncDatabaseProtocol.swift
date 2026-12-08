@@ -137,6 +137,12 @@ public struct ConnectOptions: Sendable {
     /// > Warning: Checkpoint requests are an alpha API. It may change in future releases.
     public var checkpointMode: CheckpointMode
 
+    /// Receives closed, payload-free events about this connection: when a `/sync/stream` response is established
+    /// (with how many are open) and why each iteration ended, and how long checkpoint requests took to apply.
+    ///
+    /// Defaults to `nil`, in which case nothing is reported.
+    public var diagnosticsObserver: (any SyncDiagnosticsObserver)? = nil
+
     /// Initializes a `ConnectOptions` instance with optional values.
     ///
     /// - Parameters:

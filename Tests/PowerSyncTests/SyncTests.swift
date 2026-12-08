@@ -343,6 +343,7 @@ class InMemorySyncIntegrationTests {
 
                     for instr in control {
                         if case let .closeSyncStream(hideDisconnect) = instr {
+                            stream.endReason = Self.endReason(after: arg, closing: control, hideDisconnect: hideDisconnect)
                             return SyncIterationResult(hideDisconnect: hideDisconnect)
                         }
 
@@ -834,6 +835,265 @@ class InMemorySyncIntegrationTests {
             )])))
             try await channel.pushLine(.checkpointComplete(lastOpId: "1"))
             try #require(try await query.next() == ["from server"])
+        }
+    }
+
+    /// The service can emit the write-checkpoint line before the upload loop has persisted the target:
+    /// the core defers the checkpoint and must apply it once the upload completes.
+    @Test func appliesCheckpointDeliveredBeforeUploadTargetIsPersisted() async throws {
+        let channel = AsyncThrowingChannel<Data, any Error>()
+        let delivered = Mutex(false)
+        let mockClient = MockHttpSession(
+            handleSyncLines: { _ in channel },
+            checkpointRequestHook: { request in
+                // The connect-time seed is request 1; the upload target is the next request.
+                if request.requestId > 1, !delivered.withLock({ let was = $0; $0 = true; return was }) {
+                    try await channel.pushLine(.fullCheckpoint(Checkpoint(
+                        last_op_id: "1",
+                        buckets: [BucketChecksum(bucket: "a", checksum: 0)],
+                        writeCheckpoint: String(request.requestId)
+                    )))
+                    try await channel.pushLine(.syncDataBucket(SyncDataBucket(bucket: "a", data: [OplogEntry(
+                        checksum: 0, op_id: "1", object_id: "1", object_type: "users", op: .put,
+                        data: #"{"id": "test1", "name": "from server"}"#
+                    )])))
+                    try await channel.pushLine(.checkpointComplete(lastOpId: "1"))
+                }
+                return .checkpointRequestId(request.requestId)
+            }
+        )
+
+        try await useDatabase(mockClient) { db in
+            try await db.connect(connector: TestConnector(), options: ConnectOptions(checkpointMode: .requests()))
+            await waitForStatus(db.currentStatus) { $0.connected }
+            try await db.execute(sql: "INSERT INTO users (id, name) VALUES (uuid(), ?)", parameters: ["local write"])
+
+            try await waitUntilAsync {
+                try await db.getAll("SELECT name FROM users") { try $0.getString(index: 0) } == ["from server"]
+            }
+        }
+    }
+
+    /// The service sends the replicated rows first with no write checkpoint, then the write checkpoint as a
+    /// diff, after the upload has already completed.
+    @Test func appliesRowsThenWriteCheckpointDiffAfterUploadCompleted() async throws {
+        let channel = AsyncThrowingChannel<Data, any Error>()
+        let checkpointRequests = CheckpointRequestRecorder()
+        let mockClient = MockHttpSession(
+            handleSyncLines: { _ in channel },
+            checkpointRequestHook: checkpointRequests.handler()
+        )
+
+        try await useDatabase(mockClient) { db in
+            try await db.connect(connector: TestConnector(), options: ConnectOptions(checkpointMode: .requests()))
+            await waitForStatus(db.currentStatus) { $0.connected }
+            try await db.execute(sql: "INSERT INTO users (id, name) VALUES (uuid(), ?)", parameters: ["local write"])
+            let target = try await waitForPersistedUploadTarget(db)
+            try await waitUntilAsync { try await db.getAll("SELECT 1 FROM ps_crud") { _ in 1 }.isEmpty }
+            try await sleepForSeconds(seconds: 0.3)
+
+            try await channel.pushLine(.fullCheckpoint(Checkpoint(
+                last_op_id: "1",
+                buckets: [BucketChecksum(bucket: "a", checksum: 0)],
+                writeCheckpoint: nil
+            )))
+            try await channel.pushLine(.syncDataBucket(SyncDataBucket(bucket: "a", data: [OplogEntry(
+                checksum: 0, op_id: "1", object_id: "1", object_type: "users", op: .put,
+                data: #"{"id": "test1", "name": "from server"}"#
+            )])))
+            try await channel.pushLine(.checkpointComplete(lastOpId: "1"))
+            try await sleepForSeconds(seconds: 0.3)
+            try await channel.pushLine(.checkpointDiff(CheckpointDiff(
+                lastOpID: "1", updatedBuckets: [], removedBuckets: [], writeCheckpoint: String(target)
+            )))
+            try await channel.pushLine(.checkpointComplete(lastOpId: "1"))
+
+            try await waitUntilAsync {
+                try await db.getAll("SELECT name FROM users") { try $0.getString(index: 0) } == ["from server"]
+            }
+        }
+    }
+
+    /// Subscription changes restart the sync iteration, one stream after another. A transport whose reads ignore
+    /// cancellation must not keep the earlier responses open: the client closes each one itself.
+    @Test func closesTheResponseOfEachIterationBeforeStartingTheNext() async throws {
+        let observer = RecordingSyncObserver()
+        let session = MockHttpSession(cooperativeCancellation: false) { _ in AsyncThrowingChannel() }
+
+        try await useDatabase(session) { db in
+            var options = ConnectOptions()
+            options.diagnosticsObserver = observer
+            try await db.connect(connector: TestConnector(), options: options)
+            try await waitUntil { observer.started.count == 1 }
+
+            var subscriptions: [any SyncStreamSubscription] = []
+            for index in 1...4 {
+                subscriptions.append(try await db.syncStream(name: "stream\(index)", params: nil).subscribe())
+                try await waitUntil { observer.started.count == index + 1 }
+                try #require(session.openResponses == 1)
+            }
+
+            // One response was open when each stream started, the first iteration had no predecessor and every
+            // other one followed a change of subscriptions.
+            #expect(observer.started.map(\.openStreams) == [1, 1, 1, 1, 1])
+            #expect(observer.started.map(\.startedAfter) == [nil] + Array(repeating: .subscriptionsChanged, count: 4))
+            #expect(observer.ended.map(\.reason) == Array(repeating: .subscriptionsChanged, count: 4))
+
+            try await db.disconnect()
+            #expect(session.openResponses == 0)
+            #expect(observer.stopped == 1)
+            withExtendedLifetime(subscriptions) {}
+        }
+    }
+
+    /// Connecting again while a connect is replacing the running client must leave exactly one client running.
+    @Test func overlappingConnectsLeaveOneStreamOpen() async throws {
+        let channels = PowerSync.Mutex<[AsyncThrowingChannel<Data, any Error>]>([])
+        let session = MockHttpSession { _ in
+            let channel = AsyncThrowingChannel<Data, any Error>()
+            channels.withLock { $0.append(channel) }
+            return channel
+        }
+
+        try await useDatabase(session) { db in
+            try await db.connect(connector: TestConnector(), options: ConnectOptions())
+            await waitForStatus(db.currentStatus) { $0.connected }
+
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<3 {
+                    group.addTask {
+                        try? await db.connect(connector: TestConnector(), options: ConnectOptions())
+                    }
+                }
+            }
+            await waitForStatus(db.currentStatus) { $0.connected }
+            // Let any client that was not replaced finish its first iteration, so a straggler is visible.
+            try await sleepForSeconds(seconds: 0.3)
+
+            var readers = 0
+            for channel in channels.withLock({ $0 }) where await hasReader(channel) {
+                readers += 1
+            }
+            try #require(readers == 1)
+
+            try await db.disconnect()
+            for channel in channels.withLock({ $0 }) {
+                #expect(await !hasReader(channel))
+            }
+        }
+    }
+
+    @Test func reportsWhyEachIterationEnded() async throws {
+        let observer = RecordingSyncObserver()
+        let channels = PowerSync.Mutex<[AsyncThrowingChannel<Data, any Error>]>([])
+        let session = MockHttpSession { _ in
+            let channel = AsyncThrowingChannel<Data, any Error>()
+            channels.withLock { $0.append(channel) }
+            return channel
+        }
+
+        try await useDatabase(session) { db in
+            var options = ConnectOptions(retryDelay: 0.05)
+            options.diagnosticsObserver = observer
+            try await db.connect(connector: TestConnector(), options: options)
+            try await waitUntil { observer.started.count == 1 }
+
+            func currentChannel() -> AsyncThrowingChannel<Data, any Error> {
+                channels.withLock { $0.last! }
+            }
+
+            currentChannel().fail(URLError(.networkConnectionLost))
+            try await waitUntil { observer.started.count == 2 }
+
+            currentChannel().finish()
+            try await waitUntil { observer.started.count == 3 }
+
+            try await currentChannel().pushLine(.keepAlive(tokenExpiresIn: 0))
+            try await waitUntil { observer.started.count == 4 }
+
+            #expect(observer.ended.map(\.reason) == [.transportError, .serviceEnded, .tokenExpired])
+            #expect(observer.started.map(\.startedAfter) == [nil, .transportError, .serviceEnded, .tokenExpired])
+            #expect(observer.started.allSatisfy { $0.openStreams == 1 })
+        }
+    }
+
+    @Test func reportsHowLongACheckpointRequestTookToApply() async throws {
+        let observer = RecordingSyncObserver()
+        let channel = AsyncThrowingChannel<Data, any Error>()
+        try await useDatabase(MockHttpSession { _ in channel }) { db in
+            var options = ConnectOptions(checkpointMode: .requests())
+            options.diagnosticsObserver = observer
+            try await db.connect(connector: TestConnector(), options: options)
+            await waitForStatus(db.currentStatus) { $0.connected }
+
+            let checkpoint = try await db.requestCheckpoint()
+            try await sleepForSeconds(seconds: 0.4)
+
+            // The connect-time seed consumes request ID 1, so this request is ID 2.
+            try await channel.pushLine(.fullCheckpoint(Checkpoint(
+                last_op_id: "0",
+                buckets: [BucketChecksum(bucket: "a", checksum: 0)],
+                writeCheckpoint: "2"
+            )))
+            try await channel.pushLine(.checkpointComplete(lastOpId: "0"))
+            try await checkpoint.waitForSync(timeout: 2)
+
+            let applied = try #require(observer.applied.first)
+            #expect(observer.applied.count == 1)
+            #expect(applied.latency >= 0.35 && applied.latency < 3)
+        }
+    }
+
+    /// The app watches queries over a local-only table and synced tables (`UNION ALL`). A checkpoint applied from the
+    /// service, with no local write, must wake them.
+    @Test func watchWakesOnAnAppliedCheckpointWithoutALocalWrite() async throws {
+        let channel = AsyncThrowingChannel<Data, any Error>()
+        let schema = Schema(tables: [
+            Table(name: "users", columns: [.text("name")]),
+            Table(name: "drafts", columns: [.text("state")], localOnly: true),
+        ])
+
+        try await useDatabase(MockHttpSession { _ in channel }, schema: schema) { db in
+            try await db.execute(sql: "INSERT INTO drafts (id, state) VALUES (uuid(), ?)", parameters: ["pending"])
+            let queries: [(name: String, sql: String)] = [
+                ("synced only", "SELECT id || ':' || name FROM users"),
+                ("synced then local-only", "SELECT id || ':' || name FROM users UNION ALL SELECT id || ':' || state FROM drafts"),
+                ("local-only then synced", "SELECT id || ':' || state FROM drafts UNION ALL SELECT id || ':' || name FROM users"),
+            ]
+            let seen = PowerSync.Mutex<[String: [[String]]]>([:])
+            var consumers: [Task<Void, any Error>] = []
+            for query in queries {
+                let changes = try db.watch(sql: query.sql, parameters: []) { try $0.getString(index: 0) }
+                consumers.append(Task {
+                    for try await rows in changes {
+                        seen.withLock { $0[query.name, default: []].append(rows) }
+                    }
+                })
+            }
+            defer { consumers.forEach { $0.cancel() } }
+            try await waitUntil { seen.withLock { $0.values.allSatisfy { $0.count == 1 } && $0.count == 3 } }
+
+            try await db.connect(connector: TestConnector(), options: ConnectOptions(checkpointMode: .requests()))
+            await waitForStatus(db.currentStatus) { $0.connected }
+            try await channel.pushLine(.fullCheckpoint(Checkpoint(
+                last_op_id: "1", buckets: [BucketChecksum(bucket: "a", checksum: 0)]
+            )))
+            try await channel.pushLine(.syncDataBucket(SyncDataBucket(bucket: "a", data: [OplogEntry(
+                checksum: 0, op_id: "1", object_id: "1", object_type: "users", op: .put,
+                data: #"{"id": "test1", "name": "from server"}"#
+            )])))
+            try await channel.pushLine(.checkpointComplete(lastOpId: "1"))
+            try await waitUntilAsync {
+                try await db.getAll("SELECT name FROM users") { try $0.getString(index: 0) } == ["from server"]
+            }
+
+            // No local write follows. Every watch must report the applied row.
+            try await sleepForSeconds(seconds: 2)
+            let result = seen.withLock { $0 }
+            for query in queries {
+                let emissions = result[query.name] ?? []
+                #expect(emissions.last?.contains("1:from server") == true, "\(query.name): \(emissions)")
+            }
         }
     }
 
@@ -3015,6 +3275,44 @@ private final class InfoCapturingLogger: LoggerProtocol {
     func info(_ message: String, tag: String?) {
         _infos.withLock { $0.append(message) }
     }
+}
+
+/// Whether a client is currently reading the channel: a send only completes when someone receives it.
+private func hasReader(_ channel: AsyncThrowingChannel<Data, any Error>) async -> Bool {
+    await withTaskGroup(of: Bool.self) { group in
+        group.addTask {
+            await channel.send(Data(#"{"token_expires_in": 4000}"#.utf8 + [10]))
+            return true
+        }
+        group.addTask {
+            try? await sleepForSeconds(seconds: 0.5)
+            return false
+        }
+        let first = await group.next() ?? false
+        group.cancelAll()
+        return first
+    }
+}
+
+private final class RecordingSyncObserver: SyncDiagnosticsObserver {
+    private struct State {
+        var started: [SyncStreamStarted] = []
+        var ended: [SyncStreamEnded] = []
+        var applied: [SyncCheckpointApplied] = []
+        var stopped = 0
+    }
+
+    private let state = PowerSync.Mutex(State())
+
+    var started: [SyncStreamStarted] { state.withLock { $0.started } }
+    var ended: [SyncStreamEnded] { state.withLock { $0.ended } }
+    var applied: [SyncCheckpointApplied] { state.withLock { $0.applied } }
+    var stopped: Int { state.withLock { $0.stopped } }
+
+    func syncStreamStarted(_ event: SyncStreamStarted) { state.withLock { $0.started.append(event) } }
+    func syncStreamEnded(_ event: SyncStreamEnded) { state.withLock { $0.ended.append(event) } }
+    func syncCheckpointApplied(_ event: SyncCheckpointApplied) { state.withLock { $0.applied.append(event) } }
+    func syncClientStopped() { state.withLock { $0.stopped += 1 } }
 }
 
 private final class Signal: Sendable {

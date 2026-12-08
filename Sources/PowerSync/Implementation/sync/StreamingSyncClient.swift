@@ -19,6 +19,10 @@ final class StreamingSyncClient: Sendable {
     /// Set when the connector posts checkpoint requests to a custom backend itself.
     private let customCheckpointRequestConnector: (any CustomCheckpointRequestConnector)?
     private let signals = SyncSignals()
+    /// The responses of this connection that are open. There is at most one while an iteration runs.
+    fileprivate let streamLedger = SyncStreamLedger()
+    fileprivate let lastIterationEnd = Mutex<SyncStreamEndReason?>(nil)
+    private let checkpointRequestTimes = Mutex(CheckpointRequestTimes())
 
     init(
         db: PowerSyncDatabaseImpl,
@@ -65,6 +69,11 @@ final class StreamingSyncClient: Sendable {
     /// control for that (that's the responsibility of a ``SyncCoordinator``).
     func run() -> Task<Void, any Error> {
         Task(name: "StreamingSyncClient.run") {
+            defer {
+                // Whatever way the loops ended, nothing of this client may stay open behind it.
+                streamLedger.closeAll()
+                options.diagnosticsObserver?.syncClientStopped()
+            }
             // Once both loops end, no further sync iteration can resume checkpoint request
             // waiters, so fail any that are still pending instead of leaving them suspended.
             defer { signals.tearDown() }
@@ -75,6 +84,48 @@ final class StreamingSyncClient: Sendable {
 
             let _ = try await (download, upload, checkpointRequestRetry)
         }
+    }
+
+    /// When each checkpoint request this client sent was first sent, until it is applied.
+    private struct CheckpointRequestTimes {
+        /// Requests that have been sent and not yet reported as applied, a handful at most.
+        var sentAt: [Int64: Date] = [:]
+        var lastReportedApplied: Int64?
+    }
+
+    private func noteCheckpointRequestSent(_ requestId: Int64) {
+        checkpointRequestTimes.withLock { times in
+            // A retry of the same request keeps the time of the first send.
+            guard times.sentAt[requestId] == nil else { return }
+            times.sentAt[requestId] = Date()
+            if times.sentAt.count > 32, let oldest = times.sentAt.keys.min() {
+                times.sentAt.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    /// Reports how long the oldest request the core has now applied waited, once per advance of the applied id.
+    fileprivate func noteAppliedCheckpointRequest(_ applied: Int64?) {
+        guard let observer = options.diagnosticsObserver, let applied else { return }
+        let latency: TimeInterval? = checkpointRequestTimes.withLock { times in
+            if let last = times.lastReportedApplied, applied <= last { return nil }
+            times.lastReportedApplied = applied
+            let satisfied = times.sentAt.filter { $0.key <= applied }
+            guard let oldest = satisfied.values.min() else { return nil }
+            for key in satisfied.keys {
+                times.sentAt.removeValue(forKey: key)
+            }
+            return Date().timeIntervalSince(oldest)
+        }
+        if let latency {
+            observer.syncCheckpointApplied(SyncCheckpointApplied(latency: latency))
+        }
+    }
+
+    /// Records why an iteration ended, and tells the observer.
+    fileprivate func noteIterationEnded(reason: SyncStreamEndReason, lifetime: TimeInterval?) {
+        lastIterationEnd.withLock { $0 = reason }
+        options.diagnosticsObserver?.syncStreamEnded(SyncStreamEnded(reason: reason, lifetime: lifetime))
     }
 
     private func uploadLoop(signals: SyncSignals) async throws {
@@ -232,6 +283,7 @@ The next upload iteration will be delayed.
     /// When the connector implements ``CustomCheckpointRequestConnector``, the request is posted to
     /// the custom backend instead of the service endpoint, with the same state contract.
     private func requestCheckpointFromService(requestId: Int64) async throws -> Int64 {
+        noteCheckpointRequestSent(requestId)
         let clientId = try await db.get("SELECT powersync_client_id()") { try $0.getString(index: 0) }
 
         return try await postCheckpointRequest(CheckpointRequestPayload(
@@ -457,19 +509,33 @@ The next upload iteration will be delayed.
         return (url, request)
     }
     
-    fileprivate func fetchSyncLines(request: JsonParam) async throws -> ControlInvocationsFromStream {
+    fileprivate func fetchSyncLines(request: JsonParam, iteration: IterationStream) async throws -> ControlInvocationsFromStream {
         var (url, httpRequest) = try await authenticatedRequest { endpoint in endpoint.path += "/sync/stream" }
         httpRequest.httpMethod = "POST"
         httpRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         httpRequest.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
         httpRequest.httpBody = try StreamingSyncClient.jsonEncoder.encode(request)
-        
+
+        // A connection has one live response. Anything an earlier iteration left open is closed before this
+        // one asks for its own. What the transport is still serving is counted first, so that a request the
+        // transport did not end shows, whatever the handles say.
+        let servingBefore = await httpClient.runningStreamCount() ?? 0
+        let superseded = streamLedger.closeAll()
+        let handle = SyncStreamHandle()
+        iteration.handle = handle
+
         let response: HTTPURLResponse
         let stream: SyncLineResponse
         do {
-            (response, stream) = try await httpClient.receiveSyncLines(request: httpRequest, logger: options.clientConfiguration?.requestLogger)
+            (response, stream) = try await httpClient.receiveSyncLines(
+                request: httpRequest,
+                logger: options.clientConfiguration?.requestLogger,
+                handle: handle
+            )
         } catch {
+            handle.close()
             if let responseError = error as? UnexpectedResponseError {
+                iteration.endReason = .serviceRefused
                 await handleCommonResponseErrors(response: responseError.response)
             }
 
@@ -478,8 +544,20 @@ The next upload iteration will be delayed.
 
         await handleCommonResponseErrors(response: response)
         if response.statusCode != 200 {
+            handle.close()
+            iteration.endReason = .serviceRefused
             throw PowerSyncError.operationFailed(message: "POST \(url) failed with status code \(response.statusCode)")
         }
+
+        // Counted by the transport where it can: the requests it is still serving, this one included. Cancelled
+        // requests are no longer served, so a request that survived its handle being closed is what raises it.
+        let registered = superseded + streamLedger.register(handle)
+        let serving = await httpClient.runningStreamCount()
+        let openStreams = max(registered, servingBefore + 1, serving ?? 0)
+        options.diagnosticsObserver?.syncStreamStarted(SyncStreamStarted(
+            openStreams: openStreams,
+            startedAfter: lastIterationEnd.withLock { $0 }
+        ))
 
         return ControlInvocationsFromStream(sequence: stream)
     }
@@ -506,7 +584,33 @@ private struct ActiveSyncIteration: Sendable {
         self.signals = signals
     }
     
+    /// Runs one sync iteration: one `/sync/stream` response, from the request until the core closes it.
+    ///
+    /// The response is closed before this returns or throws, so the next iteration never starts while this
+    /// one's response is still open.
     func run(group: inout ThrowingTaskGroup<Void, any Error>?) async throws -> SyncIterationResult {
+        let stream = IterationStream()
+        let result: SyncIterationResult
+        do {
+            result = try await runIteration(group: &group, stream: stream)
+        } catch {
+            finish(stream, reason: stream.endReason ?? SyncStreamEndReason(classifying: error))
+            throw error
+        }
+
+        finish(stream, reason: stream.endReason ?? .serviceEnded)
+        return result
+    }
+
+    private func finish(_ stream: IterationStream, reason: SyncStreamEndReason) {
+        let lifetime = stream.handle?.lifetime
+        // Closing the handle cancels the transport's request. It does not wait for the reader, which may be
+        // suspended in the merge below, to notice that it was cancelled.
+        stream.handle?.close()
+        syncClient.noteIterationEnded(reason: reason, lifetime: lifetime)
+    }
+
+    private func runIteration(group: inout ThrowingTaskGroup<Void, any Error>?, stream: IterationStream) async throws -> SyncIterationResult {
         defer {
             // Checkpoint requests must be reaffirmed against service state after each iteration.
             // This caters for a very rare, but possible, edge case where a BackendConnector might
@@ -549,7 +653,7 @@ private struct ActiveSyncIteration: Sendable {
                 }
 
                 do {
-                    let serviceEvents = try await syncClient.fetchSyncLines(request: request)
+                    let serviceEvents = try await syncClient.fetchSyncLines(request: request, iteration: stream)
                     // Merge the real stream, the checkpoint-validation sentinel stream and
                     // local events into a single control loop. The validation stream never
                     // yields control arguments: it only finishes when seeding succeeds, or
@@ -580,6 +684,7 @@ private struct ActiveSyncIteration: Sendable {
 
         guard let controlArgs else {
             // Rust client didn't ask for a connection?? Ok then, end the iteration and retry
+            stream.endReason = .coreClosed
             return SyncIterationResult()
         }
 
@@ -597,6 +702,7 @@ private struct ActiveSyncIteration: Sendable {
 
             for instr in control {
                 if case let .closeSyncStream(hideDisconnect) = instr {
+                    stream.endReason = Self.endReason(after: arg, closing: control, hideDisconnect: hideDisconnect)
                     return SyncIterationResult(hideDisconnect: hideDisconnect)
                 }
 
@@ -672,6 +778,8 @@ private struct ActiveSyncIteration: Sendable {
             }
             break;
         case .updateSyncStatus(status: let status):
+            // Reported before the status changes, so whoever sees the request applied has already been told.
+            syncClient.noteAppliedCheckpointRequest(status.internalLastAppliedCheckpointRequestId)
             syncClient.db.syncStatus.mutateStatus { $0.core = status }
         case .establishSyncStream(request: _, checkpointRequest: _):
             throw PowerSyncError.operationFailed(message: "There can only be one establishSyncStream instruction per sync iteration")
@@ -792,6 +900,71 @@ private struct SyncIterationResult {
     
     init(hideDisconnect: Bool = false) {
         self.hideDisconnect = hideDisconnect
+    }
+}
+
+/// What one sync iteration owns outside its structured tasks: the response it opened and why it ended. Only the
+/// iteration's own task touches it, one step after another.
+fileprivate final class IterationStream: @unchecked Sendable {
+    var handle: SyncStreamHandle?
+    var endReason: SyncStreamEndReason?
+}
+
+extension ActiveSyncIteration {
+    /// Why the core closed an iteration after `arg`, given the instructions it returned for it.
+    fileprivate static func endReason(
+        after arg: PowerSyncControlArguments,
+        closing instructions: [Instruction],
+        hideDisconnect: Bool
+    ) -> SyncStreamEndReason {
+        let tokenExpired = instructions.contains { instruction in
+            if case .fetchCredentials(didExpire: true) = instruction { return true }
+            return false
+        }
+        if tokenExpired {
+            return .tokenExpired
+        }
+
+        switch arg {
+        case .didRefreshToken:
+            return .tokenRefreshed
+        case .updateSubscriptions:
+            return .subscriptionsChanged
+        case .responseStreamEnd:
+            return .serviceEnded
+        case .textLine, .binaryLine:
+            // The core closes without a retry delay when the subscriptions it holds no longer match the request
+            // this stream was made with, and with one when a checkpoint failed its checksums.
+            return hideDisconnect ? .subscriptionsChanged : .coreClosed
+        case .start, .stop, .completedUpload, .connectionEstablished:
+            return .coreClosed
+        }
+    }
+}
+
+fileprivate extension SyncStreamEndReason {
+    /// The reason for an iteration that ended with `error`.
+    init(classifying error: any Error) {
+        if error is CancellationError {
+            self = .cancelled
+        } else if let urlError = error as? URLError {
+            self = urlError.code == .cancelled ? .cancelled : .transportError
+        } else if (error as NSError).domain == NSURLErrorDomain {
+            self = (error as NSError).code == NSURLErrorCancelled ? .cancelled : .transportError
+        } else if error is UnexpectedEndOfStreamError {
+            self = .transportError
+        } else if error is UnexpectedResponseError {
+            self = .serviceRefused
+        } else if error is CompletedSyncCheckpointTrackerError {
+            self = .protocolError
+        } else if error is CheckpointRequestError {
+            self = .checkpointRequestFailed
+        } else if case let PowerSyncError.sqliteError(_, _, message, _, _) = error,
+                  message?.contains("Sync protocol error") == true {
+            self = .protocolError
+        } else {
+            self = .otherError
+        }
     }
 }
 
