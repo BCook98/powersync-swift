@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+* Close the `/sync/stream` response of every sync iteration explicitly, before the next iteration can start.
+  An iteration ended by returning from its read loop and relied on task cancellation reaching the
+  suspended reader, or on every reference to the response being dropped, to close the response. A transport
+  that did neither left the response open while the next iteration opened another. Each response now has a
+  handle that cancels the transport's request (for `URLSession`, the data task itself) when the iteration
+  ends in any way, when the connection stops, and before the next request is made.
+* Fix overlapping `connect` calls leaving a sync client running that nothing referred to. Replacing a
+  running client suspends the coordinator, and a second `connect` that ran meanwhile started its own client,
+  which the first one then overwrote. The orphaned client kept its stream, its retry loop and its CRUD
+  upload loop. `connect` now looks again after each suspension.
+* Add `ConnectOptions.diagnosticsObserver` (`SyncDiagnosticsObserver`). It reports closed, payload-free
+  events: a stream was established (with how many responses of the connection were open), why each iteration
+  ended (`SyncStreamEndReason`), how long a checkpoint request took to apply, and that the client stopped.
 * Fix a database group being forgotten while an instance for the same database was still open. The
   group (and its single sync coordinator) was removed by database name whenever any older instance
   deallocated, so a third instance opened afterwards could get its own coordinator and run a second

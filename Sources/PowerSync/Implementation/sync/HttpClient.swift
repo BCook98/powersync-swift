@@ -6,8 +6,9 @@ protocol PowerSyncUrlSession: Sendable where Response: AsyncSequence, Response: 
 
     /// Start streaming a `/sync/stream` response body, emitting individual lines.
     ///
-    /// Throws an ``UnexpectedResponseError`` if the response can't be interpreted as sync lines.
-    func readStreamed(request: URLRequest) async throws -> (HTTPURLResponse, Response)
+    /// The session registers how to cancel the request it creates with `handle`, so that closing the handle
+    /// ends the request whatever state its reader is in.
+    func readStreamed(request: URLRequest, handle: SyncStreamHandle) async throws -> (HTTPURLResponse, Response)
 
     /// Read a full response body.
     func readFully(request: URLRequest) async throws -> (HTTPURLResponse, Data)
@@ -17,14 +18,35 @@ protocol PowerSyncUrlSession: Sendable where Response: AsyncSequence, Response: 
 extension URLSession: PowerSyncUrlSession {
     typealias Response = AsyncBytes
 
-    func readStreamed(request: URLRequest) async throws -> (HTTPURLResponse, Response) {
-        let (bytes, originalResponse) = try await self.bytes(for: request)
-        return (originalResponse as! HTTPURLResponse, bytes)
+    func readStreamed(request: URLRequest, handle: SyncStreamHandle) async throws -> (HTTPURLResponse, Response) {
+        if #available(macOS 13.0, iOS 16.0, tvOS 16.0, watchOS 9.0, *) {
+            // The delegate hands over the data task as soon as the session creates it, which is before the
+            // response arrives. Closing the handle then cancels the task itself.
+            let (bytes, originalResponse) = try await self.bytes(for: request, delegate: StreamTaskCapture(handle: handle))
+            return (originalResponse as! HTTPURLResponse, bytes)
+        } else {
+            let (bytes, originalResponse) = try await self.bytes(for: request)
+            return (originalResponse as! HTTPURLResponse, bytes)
+        }
     }
 
     func readFully(request: URLRequest) async throws -> (HTTPURLResponse, Data) {
         let (data, response) = try await self.data(for: request)
         return (response as! HTTPURLResponse, data)
+    }
+}
+
+/// Gives the stream handle a way to cancel the data task a `URLSession` created for a streamed request.
+@available(macOS 13.0, iOS 16.0, tvOS 16.0, watchOS 9.0, *)
+private final class StreamTaskCapture: NSObject, URLSessionTaskDelegate, Sendable {
+    private let handle: SyncStreamHandle
+
+    init(handle: SyncStreamHandle) {
+        self.handle = handle
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        handle.attach { task.cancel() }
     }
 }
 
@@ -41,16 +63,16 @@ extension PowerSyncUrlSession {
 /// HTTP client.
 struct HttpClient {
     // Use closures to keep the actual client specialized for the real / mocked url session.
-    private let _receiveSyncLines: @Sendable (URLRequest, SyncRequestLoggerConfiguration?) async throws -> (HTTPURLResponse, SyncLineResponse)
+    private let _receiveSyncLines: @Sendable (URLRequest, SyncRequestLoggerConfiguration?, SyncStreamHandle) async throws -> (HTTPURLResponse, SyncLineResponse)
     private let _readFully: @Sendable (URLRequest, SyncRequestLoggerConfiguration?) async throws -> (HTTPURLResponse, Data)
 
     fileprivate init<Session: PowerSyncUrlSession>(_ client: SpecializedHttpClient<Session>) {
-        _receiveSyncLines = { try await client.receiveSyncLines(request: $0, logger: $1) }
+        _receiveSyncLines = { try await client.receiveSyncLines(request: $0, logger: $1, handle: $2) }
         _readFully = { try await client.readFully(request: $0, logger: $1) }
     }
 
-    func receiveSyncLines(request: URLRequest, logger: SyncRequestLoggerConfiguration?) async throws -> (HTTPURLResponse, SyncLineResponse) {
-        try await _receiveSyncLines(request, logger)
+    func receiveSyncLines(request: URLRequest, logger: SyncRequestLoggerConfiguration?, handle: SyncStreamHandle) async throws -> (HTTPURLResponse, SyncLineResponse) {
+        try await _receiveSyncLines(request, logger, handle)
     }
     func readFully(request: URLRequest, logger: SyncRequestLoggerConfiguration?) async throws -> (HTTPURLResponse, Data) {
         try await _readFully(request, logger)
@@ -60,10 +82,16 @@ struct HttpClient {
 struct SpecializedHttpClient<Session: PowerSyncUrlSession> {
     let session: Session
 
-    func receiveSyncLines(request: URLRequest, logger: SyncRequestLoggerConfiguration?) async throws -> (HTTPURLResponse, SyncLineResponse) {
+    func receiveSyncLines(request: URLRequest, logger: SyncRequestLoggerConfiguration?, handle: SyncStreamHandle) async throws -> (HTTPURLResponse, SyncLineResponse) {
         logger?.logRequest(request: request)
         do {
-            let (response, bytes) = try await session.readStreamed(request: request)
+            // Cancelling the task that waits for the response headers closes the handle, whether or not the
+            // transport has created its request yet.
+            let (response, bytes) = try await withTaskCancellationHandler {
+                try await session.readStreamed(request: request, handle: handle)
+            } onCancel: {
+                handle.close()
+            }
             logger?.logResponse(response: response)
             let jsonStreamMimeType = "application/x-ndjson"
 
