@@ -877,20 +877,15 @@ fileprivate struct SyncStreamStalledError: Error, CustomDebugStringConvertible {
 /// Only the time the client spends waiting for the response counts: a slow apply of a line it already has does not.
 fileprivate final class StreamLivenessWatch: Sendable {
     let timeout: TimeInterval
-    /// Nanoseconds on the monotonic clock, which keeps counting while the device sleeps and does not follow
-    /// changes of the system clock.
+    /// When the current wait began, in ``StreamStallClock`` nanoseconds.
     private let waitingSince = Mutex<UInt64?>(nil)
-
-    private static func now() -> UInt64 {
-        clock_gettime_nsec_np(CLOCK_MONOTONIC)
-    }
 
     init(timeout: TimeInterval) {
         self.timeout = timeout
     }
 
     func beginWait() {
-        waitingSince.withLock { $0 = Self.now() }
+        waitingSince.withLock { $0 = StreamStallClock.now() }
     }
 
     func endWait() {
@@ -905,11 +900,13 @@ fileprivate final class StreamLivenessWatch: Sendable {
             let watcher = Task {
                 do {
                     while true {
-                        let limit = UInt64(timeout * 1_000_000_000)
-                        let deadline = (waitingSince.withLock { $0 } ?? Self.now()) &+ limit
-                        let remaining = deadline > Self.now() ? deadline - Self.now() : 0
+                        let limit = StreamStallClock.limit(forTimeout: timeout)
+                        let remaining = StreamStallClock.remaining(
+                            waitingSince: waitingSince.withLock { $0 }, now: StreamStallClock.now(), limit: limit)
                         try await sleepForSeconds(seconds: Double(remaining) / 1_000_000_000)
-                        if let since = waitingSince.withLock({ $0 }), since &+ limit <= Self.now() {
+                        if StreamStallClock.hasStalled(
+                            waitingSince: waitingSince.withLock { $0 }, now: StreamStallClock.now(), limit: limit)
+                        {
                             continuation.finish(throwing: SyncStreamStalledError(timeout: timeout))
                             return
                         }

@@ -12,7 +12,8 @@
   that drops without closing the connection, as QUIC and a suspended app can, leaves the response open and silent
   until the app notices much later. The iteration ends with `SyncStreamEndReason.streamStalled` and reconnects
   through the normal path at once, without the retry delay and without reporting a download error. Only the wait
-  for the next line counts, not the time spent applying one.
+  for the next line counts, not the time spent applying one. An infinite or very large timeout is clamped to a
+  day.
 * A disconnect is no longer recorded as the download error. Cancelling a client while its iteration waited for
   the database made the lock throw `CancellationError`, which the download loop stored in the sync status until
   the next checkpoint completed, failing `waitForSync` and checkpoint-request waiters. A new client now also

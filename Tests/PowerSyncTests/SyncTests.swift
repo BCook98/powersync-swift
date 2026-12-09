@@ -968,6 +968,23 @@ class InMemorySyncIntegrationTests {
         }
     }
 
+    /// A timeout that is infinite or absurd is clamped, not a crash: the response is simply never reported silent.
+    @Test func anInfiniteStallTimeoutDoesNotCrashTheWatch() async throws {
+        let observer = RecordingSyncObserver()
+        let session = MockHttpSession { _ in AsyncThrowingChannel() }
+
+        try await useDatabase(session) { db in
+            var options = ConnectOptions(retryDelay: 0.05)
+            options.diagnosticsObserver = observer
+            options.streamStallTimeout = .infinity
+            try await db.connect(connector: TestConnector(), options: options)
+            try await waitUntil { observer.started.count == 1 }
+            try await sleepForSeconds(seconds: 0.2)
+
+            #expect(observer.ended.isEmpty)
+        }
+    }
+
     /// Keepalive lines are lines: a response that keeps delivering them is alive, however quiet the data is.
     @Test func keepsAResponseThatDeliversKeepalives() async throws {
         let observer = RecordingSyncObserver()
