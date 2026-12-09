@@ -615,6 +615,9 @@ private struct ActiveSyncIteration: Sendable {
             result = try await runIteration(group: &group, stream: stream)
         } catch {
             await finish(stream, reason: stream.endReason ?? SyncStreamEndReason(classifying: error))
+            // The core is told the iteration is over on this path too. Otherwise it keeps reporting the connection
+            // as established after a failure or a disconnect that landed in the middle of a line.
+            _ = try? await stopCore()
             throw error
         }
 
@@ -752,9 +755,15 @@ private struct ActiveSyncIteration: Sendable {
             }
         }
         
-        // We use an immediately-awaited Task.detached here because running the stop command shouldn't
-        // get aborted.
-        return try await Task.detached {
+        return try await stopCore()
+    }
+
+    /// Tells the core the iteration is over and applies what it answers.
+    ///
+    /// This is an immediately-awaited `Task.detached` because running the stop command shouldn't get aborted: it
+    /// must run to the end when the iteration is being cancelled too.
+    private func stopCore() async throws -> SyncIterationResult {
+        try await Task.detached {
             let control = try await powersyncControl(.stop)
             for instr in control {
                 if case let .closeSyncStream(hideDisconnect) = instr {

@@ -40,6 +40,12 @@ struct StreamStallClockTests {
 
     @Test func anOrdinaryTimeoutIsConvertedToNanoseconds() {
         #expect(StreamStallClock.limit(forTimeout: 60) == 60 * second)
-        #expect(StreamStallClock.limit(forTimeout: 0.3) == 300_000_000)
+        #expect(StreamStallClock.limit(forTimeout: 2.5) == 2_500_000_000)
+    }
+
+    /// A limit of zero would make the watch loop without sleeping, so a short positive timeout is raised to a second.
+    @Test(arguments: [0.3, 0.001, 1e-9, 1e-300, Double.leastNonzeroMagnitude, 1])
+    func aShortPositiveTimeoutIsRaisedToASecond(timeout: TimeInterval) {
+        #expect(StreamStallClock.limit(forTimeout: timeout) == second)
     }
 }
