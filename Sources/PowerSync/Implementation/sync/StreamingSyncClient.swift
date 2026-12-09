@@ -78,6 +78,9 @@ final class StreamingSyncClient: Sendable {
             // waiters, so fail any that are still pending instead of leaving them suspended.
             defer { signals.tearDown() }
 
+            // An error of an earlier client is not this client's: nobody waiting on it may fail with it.
+            db.syncStatus.maybeMutateStatus(shouldUpdate: { $0.internalDownloadError != nil }, apply: { $0.internalDownloadError = nil })
+
             async let download: () = downloadLoop(signals: signals)
             async let upload: () = uploadLoop(signals: signals)
             async let checkpointRequestRetry: () = checkpointRequestRetryLoop(signals: signals)
@@ -123,9 +126,10 @@ final class StreamingSyncClient: Sendable {
     }
 
     /// Records why an iteration ended, and tells the observer.
-    fileprivate func noteIterationEnded(reason: SyncStreamEndReason, lifetime: TimeInterval?) {
+    fileprivate func noteIterationEnded(reason: SyncStreamEndReason, lifetime: TimeInterval?, networkProtocol: SyncStreamProtocol?) {
         lastIterationEnd.withLock { $0 = reason }
-        options.diagnosticsObserver?.syncStreamEnded(SyncStreamEnded(reason: reason, lifetime: lifetime))
+        options.diagnosticsObserver?.syncStreamEnded(
+            SyncStreamEnded(reason: reason, lifetime: lifetime, networkProtocol: networkProtocol))
     }
 
     private func uploadLoop(signals: SyncSignals) async throws {
@@ -469,10 +473,22 @@ The next upload iteration will be delayed.
                     result = try await iteration.run(group: &group)
                 }
             } catch {
-                result = SyncIterationResult()
-                
-                db.logger.error("Error in streamingSync: \(error)", tag: tag)
-                db.syncStatus.mutateStatus { $0.internalDownloadError = error }
+                // A disconnect cancels this task, and whatever the iteration was doing then (a lock, a read)
+                // fails with it. That is not a download error: recording it would fail every checkpoint waiter of
+                // the next client until its first checkpoint completes.
+                if Task.isCancelled { break }
+
+                if error is SyncStreamStalledError {
+                    // A silent stream was closed on purpose and the next one is requested at once: no error to
+                    // report, and no storm to hold back, since every stall takes the stall timeout of silence.
+                    db.logger.warning("Restarting a sync stream that went silent: \(error)", tag: tag)
+                    result = SyncIterationResult(hideDisconnect: true)
+                } else {
+                    result = SyncIterationResult()
+
+                    db.logger.error("Error in streamingSync: \(error)", tag: tag)
+                    db.syncStatus.mutateStatus { $0.internalDownloadError = error }
+                }
             }
             
             if !result.hideDisconnect {
@@ -510,19 +526,23 @@ The next upload iteration will be delayed.
     }
     
     fileprivate func fetchSyncLines(request: JsonParam, iteration: IterationStream) async throws -> ControlInvocationsFromStream {
+        // A connection has one live response. Anything an earlier iteration left open is closed before this
+        // one asks for its own. What the transport is still serving is counted first, so that a request the
+        // transport did not end shows, whatever the handles say.
+        // Only when something reports it: the count walks every task of the session.
+        let reportsStreams = options.diagnosticsObserver != nil
+        let servingBefore = reportsStreams ? await httpClient.runningStreamCount() ?? 0 : 0
+        let superseded = streamLedger.closeAll()
+        let handle = SyncStreamHandle()
+        iteration.handle = handle
+
+        // The credentials are read last, with nothing to await between them and the request being sent, so a token
+        // that expired while this task waited above is never the one that goes out.
         var (url, httpRequest) = try await authenticatedRequest { endpoint in endpoint.path += "/sync/stream" }
         httpRequest.httpMethod = "POST"
         httpRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         httpRequest.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
         httpRequest.httpBody = try StreamingSyncClient.jsonEncoder.encode(request)
-
-        // A connection has one live response. Anything an earlier iteration left open is closed before this
-        // one asks for its own. What the transport is still serving is counted first, so that a request the
-        // transport did not end shows, whatever the handles say.
-        let servingBefore = await httpClient.runningStreamCount() ?? 0
-        let superseded = streamLedger.closeAll()
-        let handle = SyncStreamHandle()
-        iteration.handle = handle
 
         let response: HTTPURLResponse
         let stream: SyncLineResponse
@@ -552,7 +572,7 @@ The next upload iteration will be delayed.
         // Counted by the transport where it can: the requests it is still serving, this one included. Cancelled
         // requests are no longer served, so a request that survived its handle being closed is what raises it.
         let registered = superseded + streamLedger.register(handle)
-        let serving = await httpClient.runningStreamCount()
+        let serving = reportsStreams ? await httpClient.runningStreamCount() : nil
         let openStreams = max(registered, servingBefore + 1, serving ?? 0)
         options.diagnosticsObserver?.syncStreamStarted(SyncStreamStarted(
             openStreams: openStreams,
@@ -594,20 +614,22 @@ private struct ActiveSyncIteration: Sendable {
         do {
             result = try await runIteration(group: &group, stream: stream)
         } catch {
-            finish(stream, reason: stream.endReason ?? SyncStreamEndReason(classifying: error))
+            await finish(stream, reason: stream.endReason ?? SyncStreamEndReason(classifying: error))
             throw error
         }
 
-        finish(stream, reason: stream.endReason ?? .serviceEnded)
+        await finish(stream, reason: stream.endReason ?? .serviceEnded)
         return result
     }
 
-    private func finish(_ stream: IterationStream, reason: SyncStreamEndReason) {
+    private func finish(_ stream: IterationStream, reason: SyncStreamEndReason) async {
         let lifetime = stream.handle?.lifetime
         // Closing the handle cancels the transport's request. It does not wait for the reader, which may be
         // suspended in the merge below, to notice that it was cancelled.
         stream.handle?.close()
-        syncClient.noteIterationEnded(reason: reason, lifetime: lifetime)
+        // The transport reports the protocol with the request's metrics, which follow the request's end.
+        let networkProtocol = await stream.handle?.protocolAfterClose(timeout: 0.3)
+        syncClient.noteIterationEnded(reason: reason, lifetime: lifetime, networkProtocol: networkProtocol)
     }
 
     private func runIteration(group: inout ThrowingTaskGroup<Void, any Error>?, stream: IterationStream) async throws -> SyncIterationResult {
@@ -661,10 +683,16 @@ private struct ActiveSyncIteration: Sendable {
                     // from any input sequence, a seed failure still tears down this sync
                     // iteration even while sync-line events are allowed to flow before
                     // checkpoint request state is ready.
+                    // The liveness watch is merged in the same way: it never yields, it throws when the response has
+                    // delivered no line for too long.
+                    let liveness = StreamLivenessWatch(timeout: syncClient.options.streamStallTimeout)
                     controlArgs = AsyncAlgorithms.merge(
-                        serviceEvents,
-                        checkpointRequestStateValidationEvents(task: checkpointRequestStateSeed),
-                        pendingLocalEvents
+                        AsyncAlgorithms.merge(
+                            serviceEvents.watched(by: liveness),
+                            checkpointRequestStateValidationEvents(task: checkpointRequestStateSeed),
+                            pendingLocalEvents
+                        ),
+                        liveness.stalls()
                     )
                 } catch {
                     let streamError = error
@@ -826,11 +854,71 @@ private struct ActiveSyncIteration: Sendable {
 }
 
 fileprivate typealias CheckpointRequestStateValidationEvents = AsyncThrowingStream<PowerSyncControlArguments, any Error>
-fileprivate typealias SyncControlEvents = AsyncMerge3Sequence<
-    ControlInvocationsFromStream,
-    CheckpointRequestStateValidationEvents,
-    AsyncStream<PowerSyncControlArguments>
+fileprivate typealias SyncControlEvents = AsyncMerge2Sequence<
+    AsyncMerge3Sequence<
+        ControlInvocationsFromStream,
+        CheckpointRequestStateValidationEvents,
+        AsyncStream<PowerSyncControlArguments>
+    >,
+    AsyncThrowingStream<PowerSyncControlArguments, any Error>
 >
+
+/// A `/sync/stream` response that delivered no line for the stall timeout.
+fileprivate struct SyncStreamStalledError: Error, CustomDebugStringConvertible {
+    let timeout: TimeInterval
+
+    var debugDescription: String {
+        "No sync line, keepalives included, arrived for \(timeout) seconds"
+    }
+}
+
+/// Tells when a response is waiting for its next line for longer than the stall timeout.
+///
+/// Only the time the client spends waiting for the response counts: a slow apply of a line it already has does not.
+fileprivate final class StreamLivenessWatch: Sendable {
+    let timeout: TimeInterval
+    /// When the current wait began, in ``StreamStallClock`` nanoseconds.
+    private let waitingSince = Mutex<UInt64?>(nil)
+
+    init(timeout: TimeInterval) {
+        self.timeout = timeout
+    }
+
+    func beginWait() {
+        waitingSince.withLock { $0 = StreamStallClock.now() }
+    }
+
+    func endWait() {
+        waitingSince.withLock { $0 = nil }
+    }
+
+    /// An event stream that never yields and throws ``SyncStreamStalledError`` once a wait outlasts the timeout.
+    /// With a timeout of zero or less it never throws.
+    func stalls() -> AsyncThrowingStream<PowerSyncControlArguments, any Error> {
+        AsyncThrowingStream { continuation in
+            guard timeout > 0 else { return }
+            let watcher = Task {
+                do {
+                    while true {
+                        let limit = StreamStallClock.limit(forTimeout: timeout)
+                        let remaining = StreamStallClock.remaining(
+                            waitingSince: waitingSince.withLock { $0 }, now: StreamStallClock.now(), limit: limit)
+                        try await sleepForSeconds(seconds: Double(remaining) / 1_000_000_000)
+                        if StreamStallClock.hasStalled(
+                            waitingSince: waitingSince.withLock { $0 }, now: StreamStallClock.now(), limit: limit)
+                        {
+                            continuation.finish(throwing: SyncStreamStalledError(timeout: timeout))
+                            return
+                        }
+                    }
+                } catch {
+                    continuation.finish()
+                }
+            }
+            continuation.onTermination = { @Sendable _ in watcher.cancel() }
+        }
+    }
+}
 
 /// Converts checkpoint request validation into an event stream that only signals completion/error.
 ///
@@ -861,32 +949,39 @@ fileprivate struct ControlInvocationsFromStream: AsyncSequence, Sendable {
     typealias Element = PowerSyncControlArguments
 
     let sequence: SyncLineResponse
-    
+    var liveness: StreamLivenessWatch?
+
+    func watched(by liveness: StreamLivenessWatch) -> ControlInvocationsFromStream {
+        ControlInvocationsFromStream(sequence: sequence, liveness: liveness)
+    }
+
     func makeAsyncIterator() -> ControlInvocationsFromStreamIterator {
-        .beforeStart(self.sequence)
+        .beforeStart(self.sequence, liveness)
     }
 }
 
 fileprivate enum ControlInvocationsFromStreamIterator: AsyncIteratorProtocol {
     typealias Element = PowerSyncControlArguments
 
-    case beforeStart(SyncLineResponse)
-    case isReceiving(SyncLineResponseIterator)
+    case beforeStart(SyncLineResponse, StreamLivenessWatch?)
+    case isReceiving(SyncLineResponseIterator, StreamLivenessWatch?)
     case eof
     
     mutating func next() async throws -> PowerSyncControlArguments? {
         switch self {
-        case .beforeStart(let sequence):
-            self = .isReceiving(sequence.makeAsyncIterator())
+        case .beforeStart(let sequence, let liveness):
+            self = .isReceiving(sequence.makeAsyncIterator(), liveness)
             return .connectionEstablished
-        case .isReceiving(var iterator):
+        case .isReceiving(var iterator, let liveness):
+            liveness?.beginWait()
+            defer { liveness?.endWait() }
             let next = try await iterator.next()
             switch next {
             case .none:
                 self = .eof
                 return .responseStreamEnd
             case .some(.text(contents: let contents)):
-                self = .isReceiving(iterator)
+                self = .isReceiving(iterator, liveness)
                 return .textLine(line: contents)
             }
         case .eof:
@@ -953,6 +1048,8 @@ fileprivate extension SyncStreamEndReason {
             self = (error as NSError).code == NSURLErrorCancelled ? .cancelled : .transportError
         } else if error is UnexpectedEndOfStreamError {
             self = .transportError
+        } else if error is SyncStreamStalledError {
+            self = .streamStalled
         } else if error is UnexpectedResponseError {
             self = .serviceRefused
         } else if error is CompletedSyncCheckpointTrackerError {

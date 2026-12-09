@@ -946,6 +946,152 @@ class InMemorySyncIntegrationTests {
         }
     }
 
+    /// A response that goes silent without closing, as a dropped path does, is closed after the stall timeout and the
+    /// client reconnects through the normal path. The reason and the protocol the transport reported are reported.
+    @Test func closesAndRestartsAResponseThatStopsDeliveringLines() async throws {
+        let observer = RecordingSyncObserver()
+        let session = MockHttpSession(reportedProtocol: .h3) { _ in AsyncThrowingChannel() }
+
+        try await useDatabase(session) { db in
+            var options = ConnectOptions(retryDelay: 0.05)
+            options.diagnosticsObserver = observer
+            options.streamStallTimeout = 0.3
+            try await db.connect(connector: TestConnector(), options: options)
+            try await waitUntil { observer.started.count >= 2 }
+
+            #expect(observer.ended.first?.reason == .streamStalled)
+            #expect(observer.ended.first?.networkProtocol == .h3)
+            #expect(observer.started[1].startedAfter == .streamStalled)
+            #expect(session.openResponses == 1)
+            try await db.disconnect()
+            #expect(session.openResponses == 0)
+        }
+    }
+
+    /// A timeout that is infinite or absurd is clamped, not a crash: the response is simply never reported silent.
+    @Test func anInfiniteStallTimeoutDoesNotCrashTheWatch() async throws {
+        let observer = RecordingSyncObserver()
+        let session = MockHttpSession { _ in AsyncThrowingChannel() }
+
+        try await useDatabase(session) { db in
+            var options = ConnectOptions(retryDelay: 0.05)
+            options.diagnosticsObserver = observer
+            options.streamStallTimeout = .infinity
+            try await db.connect(connector: TestConnector(), options: options)
+            try await waitUntil { observer.started.count == 1 }
+            try await sleepForSeconds(seconds: 0.2)
+
+            #expect(observer.ended.isEmpty)
+        }
+    }
+
+    /// Keepalive lines are lines: a response that keeps delivering them is alive, however quiet the data is.
+    @Test func keepsAResponseThatDeliversKeepalives() async throws {
+        let observer = RecordingSyncObserver()
+        let channel = AsyncThrowingChannel<Data, any Error>()
+        let session = MockHttpSession { _ in channel }
+
+        try await useDatabase(session) { db in
+            var options = ConnectOptions(retryDelay: 0.05)
+            options.diagnosticsObserver = observer
+            options.streamStallTimeout = 0.4
+            try await db.connect(connector: TestConnector(), options: options)
+            try await waitUntil { observer.started.count == 1 }
+            for _ in 0..<8 {
+                try await sleepForSeconds(seconds: 0.15)
+                try await channel.pushLine(.keepAlive(tokenExpiresIn: 4000))
+            }
+
+            #expect(observer.ended.isEmpty)
+            #expect(observer.started.count == 1)
+        }
+    }
+
+    /// The watch measures the wait for the next line, not the time the client spends applying one it already has.
+    @Test func doesNotCountTimeSpentApplyingLinesAsSilence() async throws {
+        let observer = RecordingSyncObserver()
+        let channel = AsyncThrowingChannel<Data, any Error>()
+        let session = MockHttpSession { _ in channel }
+
+        try await useDatabase(session) { db in
+            var options = ConnectOptions(retryDelay: 0.05)
+            options.diagnosticsObserver = observer
+            options.streamStallTimeout = 0.4
+            try await db.connect(connector: TestConnector(), options: options)
+            try await waitUntil { observer.started.count == 1 }
+            // A write transaction held for longer than the timeout keeps the client from applying a line it has
+            // already read.
+            let blocker = Task { try await db.writeTransaction { _ in Thread.sleep(forTimeInterval: 0.7) } }
+            try await sleepForSeconds(seconds: 0.05)
+            try await channel.pushLine(.keepAlive(tokenExpiresIn: 4000))
+            _ = try await blocker.value
+            try await sleepForSeconds(seconds: 0.15)
+
+            #expect(observer.ended.isEmpty)
+        }
+    }
+
+    /// A disconnect cancels a client whose iteration is waiting for the database. The cancelled lock is not a download
+    /// error: left in the status it would fail every checkpoint waiter of the next client.
+    @Test func aDisconnectWhileTheIterationWaitsForTheDatabaseLeavesNoDownloadError() async throws {
+        let session = MockHttpSession { _ in AsyncThrowingChannel() }
+
+        try await useDatabase(session) { db in
+            let writerHoldsTheLock = Signal()
+            let blocker = Task {
+                try await db.writeTransaction { _ in
+                    Task { await writerHoldsTheLock.complete() }
+                    Thread.sleep(forTimeInterval: 0.6)
+                }
+            }
+            await writerHoldsTheLock.await()
+            // The iteration's first control call queues behind the writer.
+            try await db.connect(connector: TestConnector(), options: ConnectOptions(retryDelay: 0.05))
+            try await sleepForSeconds(seconds: 0.1)
+
+            try await db.disconnect()
+            _ = try await blocker.value
+
+            #expect(db.currentStatus.downloadError == nil)
+        }
+    }
+
+    /// An error of an earlier client is gone when the next one starts.
+    @Test func aNewClientStartsWithoutTheDownloadErrorOfTheOneBefore() async throws {
+        let attempts = Mutex(0)
+        let session = MockHttpSession { _ in
+            if attempts.withLock({ $0 += 1; return $0 }) == 1 { throw URLError(.notConnectedToInternet) }
+            return AsyncThrowingChannel()
+        }
+
+        try await useDatabase(session) { db in
+            try await db.connect(connector: TestConnector(), options: ConnectOptions(retryDelay: 60))
+            try await waitUntil { db.currentStatus.downloadError != nil }
+            try await db.disconnect()
+            try await db.connect(connector: TestConnector(), options: ConnectOptions(retryDelay: 60))
+            await waitForStatus(db.currentStatus) { $0.connected }
+
+            #expect(db.currentStatus.downloadError == nil)
+        }
+    }
+
+    /// A silent response is replaced at once, not after the retry delay, and is not a download error.
+    @Test func restartsAStalledResponseWithoutTheRetryDelayOrAnError() async throws {
+        let observer = RecordingSyncObserver()
+        let session = MockHttpSession { _ in AsyncThrowingChannel() }
+
+        try await useDatabase(session) { db in
+            var options = ConnectOptions(retryDelay: 60)
+            options.diagnosticsObserver = observer
+            options.streamStallTimeout = 0.3
+            try await db.connect(connector: TestConnector(), options: options)
+            try await waitUntil { observer.started.count >= 2 }
+
+            #expect(observer.started[1].startedAfter == .streamStalled)
+            #expect(db.currentStatus.downloadError == nil)
+        }
+    }
+
     /// Connecting again while a connect is replacing the running client must leave exactly one client running.
     @Test func overlappingConnectsLeaveOneStreamOpen() async throws {
         let channels = PowerSync.Mutex<[AsyncThrowingChannel<Data, any Error>]>([])

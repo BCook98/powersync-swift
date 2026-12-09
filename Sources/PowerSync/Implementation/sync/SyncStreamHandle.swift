@@ -12,9 +12,55 @@ final class SyncStreamHandle: Sendable {
         var cancel: (@Sendable () -> Void)?
         var onClose: (@Sendable () -> Void)?
         var establishedAt: Date?
+        var expectsMetrics = false
+        var networkProtocol: SyncStreamProtocol?
     }
 
     private let state = Mutex(State())
+    private let metrics: (stream: AsyncStream<SyncStreamProtocol>, continuation: AsyncStream<SyncStreamProtocol>.Continuation) = {
+        var continuation: AsyncStream<SyncStreamProtocol>.Continuation!
+        let stream = AsyncStream<SyncStreamProtocol>(bufferingPolicy: .bufferingNewest(1)) { continuation = $0 }
+        return (stream, continuation)
+    }()
+
+    /// The transport will report the protocol of this request when the request ends.
+    func expectProtocolMetrics() {
+        state.withLock { $0.expectsMetrics = true }
+    }
+
+    /// Records the protocol the request travelled over.
+    func recordProtocol(_ networkProtocol: SyncStreamProtocol) {
+        let first = state.withLock { state -> Bool in
+            if state.networkProtocol != nil { return false }
+            state.networkProtocol = networkProtocol
+            return true
+        }
+        if first {
+            metrics.continuation.yield(networkProtocol)
+            metrics.continuation.finish()
+        }
+    }
+
+    /// The protocol of the request: what the transport reported, waiting up to `timeout` for a transport that reports
+    /// it when the request ends. Nil when the transport reports none.
+    func protocolAfterClose(timeout: TimeInterval) async -> SyncStreamProtocol? {
+        let (known, expected) = state.withLock { ($0.networkProtocol, $0.expectsMetrics) }
+        if let known { return known }
+        guard expected else { return nil }
+        return await withTaskGroup(of: SyncStreamProtocol?.self) { group in
+            group.addTask {
+                for await networkProtocol in self.metrics.stream { return networkProtocol }
+                return nil
+            }
+            group.addTask {
+                try? await sleepForSeconds(seconds: timeout)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
 
     /// Lets the transport register how to cancel the request it created for this handle.
     func attach(cancel: @escaping @Sendable () -> Void) {

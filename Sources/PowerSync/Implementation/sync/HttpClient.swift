@@ -63,7 +63,14 @@ private final class StreamTaskCapture: NSObject, URLSessionTaskDelegate, Sendabl
     }
 
     func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        handle.expectProtocolMetrics()
         handle.attach { task.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        if let networkProtocol = SyncStreamProtocol(networkProtocolName: metrics.transactionMetrics.last?.networkProtocolName) {
+            handle.recordProtocol(networkProtocol)
+        }
     }
 }
 

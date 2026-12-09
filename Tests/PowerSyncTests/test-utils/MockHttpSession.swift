@@ -26,12 +26,14 @@ final class MockHttpSession: PowerSyncUrlSession {
     
     init(
         cooperativeCancellation: Bool = true,
+        reportedProtocol: SyncStreamProtocol? = nil,
         handleSyncLines: @Sendable @escaping (_ request: URLRequest) async throws -> AsyncThrowingChannel<Data, any Error>,
         checkpointRequestHook: @Sendable @escaping (_ request: MockCheckpointRequest) async throws -> MockCheckpointRequestResponse = { request in
             .checkpointRequestId(request.requestId)
         }
     ) {
         self.cooperativeCancellation = cooperativeCancellation
+        self.reportedProtocol = reportedProtocol
         self.handleSyncLines = handleSyncLines
         self.checkpointRequestHook = checkpointRequestHook
     }
@@ -47,6 +49,10 @@ final class MockHttpSession: PowerSyncUrlSession {
     /// as a transport whose reader is not cancellation aware would.
     let cooperativeCancellation: Bool
 
+    /// The protocol this transport reports for a response when the response ends, as a `URLSession` does with the
+    /// metrics of its task.
+    let reportedProtocol: SyncStreamProtocol?
+
     func readStreamed(request: URLRequest, handle: SyncStreamHandle) async throws -> (HTTPURLResponse, Response) {
         try #require(request.url?.path == "/sync/stream")
         _requestPaths.withLock { $0.append("/sync/stream") }
@@ -56,7 +62,9 @@ final class MockHttpSession: PowerSyncUrlSession {
 
         let gate = ReleaseGate()
         _openResponses.withLock { $0 += 1 }
-        handle.attach { [weak self] in
+        if reportedProtocol != nil { handle.expectProtocolMetrics() }
+        handle.attach { [weak self, reportedProtocol] in
+            if let reportedProtocol { handle.recordProtocol(reportedProtocol) }
             gate.release()
             self?._openResponses.withLock { $0 -= 1 }
         }

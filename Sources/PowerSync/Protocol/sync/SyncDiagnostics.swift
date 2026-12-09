@@ -17,6 +17,9 @@ public enum SyncStreamEndReason: String, Sendable, CaseIterable {
     case protocolError = "protocol_error"
     /// The connection failed, timed out or ended in the middle of a line.
     case transportError = "transport_error"
+    /// The response was established but delivered no line, keepalives included, for the stream stall timeout, so the
+    /// client closed it and reconnected.
+    case streamStalled = "stream_stalled"
     /// The checkpoint request that seeds the connection failed.
     case checkpointRequestFailed = "checkpoint_request_failed"
     /// The service answered the stream request with an error status or an unexpected body.
@@ -25,6 +28,26 @@ public enum SyncStreamEndReason: String, Sendable, CaseIterable {
     case cancelled
     /// Any other error.
     case otherError = "other_error"
+}
+
+/// The HTTP protocol a `/sync/stream` response travelled over. The values are a closed list.
+public enum SyncStreamProtocol: String, Sendable, CaseIterable {
+    case h3
+    case h2
+    case http11 = "http/1.1"
+    case other
+
+    /// Maps `URLSessionTaskTransactionMetrics.networkProtocolName` (an ALPN identifier such as `h3`, `h2` or
+    /// `http/1.1`) to the closed list. Returns nil when the transport reported no protocol.
+    public init?(networkProtocolName name: String?) {
+        guard let name, !name.isEmpty else { return nil }
+        switch name.lowercased() {
+        case "h3": self = .h3
+        case "h2": self = .h2
+        case "http/1.1": self = .http11
+        default: self = .other
+        }
+    }
 }
 
 /// A `/sync/stream` response was established.
@@ -52,9 +75,15 @@ public struct SyncStreamEnded: Sendable, Equatable {
     /// before it had a response.
     public let lifetime: TimeInterval?
 
-    public init(reason: SyncStreamEndReason, lifetime: TimeInterval?) {
+    /// The protocol the response travelled over, or `nil` when it had no response or the transport doesn't report
+    /// one. A `URLSession` reports it with the task's metrics, which arrive when the task ends, so this event waits
+    /// briefly for them.
+    public let networkProtocol: SyncStreamProtocol?
+
+    public init(reason: SyncStreamEndReason, lifetime: TimeInterval?, networkProtocol: SyncStreamProtocol? = nil) {
         self.reason = reason
         self.lifetime = lifetime
+        self.networkProtocol = networkProtocol
     }
 }
 
