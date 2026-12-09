@@ -78,6 +78,9 @@ final class StreamingSyncClient: Sendable {
             // waiters, so fail any that are still pending instead of leaving them suspended.
             defer { signals.tearDown() }
 
+            // An error of an earlier client is not this client's: nobody waiting on it may fail with it.
+            db.syncStatus.maybeMutateStatus(shouldUpdate: { $0.internalDownloadError != nil }, apply: { $0.internalDownloadError = nil })
+
             async let download: () = downloadLoop(signals: signals)
             async let upload: () = uploadLoop(signals: signals)
             async let checkpointRequestRetry: () = checkpointRequestRetryLoop(signals: signals)
@@ -470,10 +473,22 @@ The next upload iteration will be delayed.
                     result = try await iteration.run(group: &group)
                 }
             } catch {
-                result = SyncIterationResult()
-                
-                db.logger.error("Error in streamingSync: \(error)", tag: tag)
-                db.syncStatus.mutateStatus { $0.internalDownloadError = error }
+                // A disconnect cancels this task, and whatever the iteration was doing then (a lock, a read)
+                // fails with it. That is not a download error: recording it would fail every checkpoint waiter of
+                // the next client until its first checkpoint completes.
+                if Task.isCancelled { break }
+
+                if error is SyncStreamStalledError {
+                    // A silent stream was closed on purpose and the next one is requested at once: no error to
+                    // report, and no storm to hold back, since every stall takes the stall timeout of silence.
+                    db.logger.warning("Restarting a sync stream that went silent: \(error)", tag: tag)
+                    result = SyncIterationResult(hideDisconnect: true)
+                } else {
+                    result = SyncIterationResult()
+
+                    db.logger.error("Error in streamingSync: \(error)", tag: tag)
+                    db.syncStatus.mutateStatus { $0.internalDownloadError = error }
+                }
             }
             
             if !result.hideDisconnect {
@@ -514,7 +529,9 @@ The next upload iteration will be delayed.
         // A connection has one live response. Anything an earlier iteration left open is closed before this
         // one asks for its own. What the transport is still serving is counted first, so that a request the
         // transport did not end shows, whatever the handles say.
-        let servingBefore = await httpClient.runningStreamCount() ?? 0
+        // Only when something reports it: the count walks every task of the session.
+        let reportsStreams = options.diagnosticsObserver != nil
+        let servingBefore = reportsStreams ? await httpClient.runningStreamCount() ?? 0 : 0
         let superseded = streamLedger.closeAll()
         let handle = SyncStreamHandle()
         iteration.handle = handle
@@ -555,7 +572,7 @@ The next upload iteration will be delayed.
         // Counted by the transport where it can: the requests it is still serving, this one included. Cancelled
         // requests are no longer served, so a request that survived its handle being closed is what raises it.
         let registered = superseded + streamLedger.register(handle)
-        let serving = await httpClient.runningStreamCount()
+        let serving = reportsStreams ? await httpClient.runningStreamCount() : nil
         let openStreams = max(registered, servingBefore + 1, serving ?? 0)
         options.diagnosticsObserver?.syncStreamStarted(SyncStreamStarted(
             openStreams: openStreams,
@@ -860,14 +877,20 @@ fileprivate struct SyncStreamStalledError: Error, CustomDebugStringConvertible {
 /// Only the time the client spends waiting for the response counts: a slow apply of a line it already has does not.
 fileprivate final class StreamLivenessWatch: Sendable {
     let timeout: TimeInterval
-    private let waitingSince = Mutex<Date?>(nil)
+    /// Nanoseconds on the monotonic clock, which keeps counting while the device sleeps and does not follow
+    /// changes of the system clock.
+    private let waitingSince = Mutex<UInt64?>(nil)
+
+    private static func now() -> UInt64 {
+        clock_gettime_nsec_np(CLOCK_MONOTONIC)
+    }
 
     init(timeout: TimeInterval) {
         self.timeout = timeout
     }
 
     func beginWait() {
-        waitingSince.withLock { $0 = Date() }
+        waitingSince.withLock { $0 = Self.now() }
     }
 
     func endWait() {
@@ -882,10 +905,11 @@ fileprivate final class StreamLivenessWatch: Sendable {
             let watcher = Task {
                 do {
                     while true {
-                        let since = waitingSince.withLock { $0 }
-                        let remaining = (since ?? Date()).addingTimeInterval(timeout).timeIntervalSinceNow
-                        try await sleepForSeconds(seconds: max(0, remaining))
-                        if let since = waitingSince.withLock({ $0 }), since.addingTimeInterval(timeout) <= Date() {
+                        let limit = UInt64(timeout * 1_000_000_000)
+                        let deadline = (waitingSince.withLock { $0 } ?? Self.now()) &+ limit
+                        let remaining = deadline > Self.now() ? deadline - Self.now() : 0
+                        try await sleepForSeconds(seconds: Double(remaining) / 1_000_000_000)
+                        if let since = waitingSince.withLock({ $0 }), since &+ limit <= Self.now() {
                             continuation.finish(throwing: SyncStreamStalledError(timeout: timeout))
                             return
                         }

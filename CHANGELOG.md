@@ -11,7 +11,12 @@
   `ConnectOptions.streamStallTimeout` (default 60 seconds, three keepalive intervals; `0` turns it off). A path
   that drops without closing the connection, as QUIC and a suspended app can, leaves the response open and silent
   until the app notices much later. The iteration ends with `SyncStreamEndReason.streamStalled` and reconnects
-  through the normal path. Only the wait for the next line counts, not the time spent applying one.
+  through the normal path at once, without the retry delay and without reporting a download error. Only the wait
+  for the next line counts, not the time spent applying one.
+* A disconnect is no longer recorded as the download error. Cancelling a client while its iteration waited for
+  the database made the lock throw `CancellationError`, which the download loop stored in the sync status until
+  the next checkpoint completed, failing `waitForSync` and checkpoint-request waiters. A new client now also
+  starts without the download error of the one before it.
 * `SyncStreamEnded.networkProtocol` (`SyncStreamProtocol`: `h3`, `h2`, `http/1.1`, `other`) reports the protocol
   from `URLSessionTaskMetrics`, which a `URLSession` delivers when the request ends.
 * Close the `/sync/stream` response of every sync iteration explicitly, before the next iteration can start.

@@ -1014,6 +1014,67 @@ class InMemorySyncIntegrationTests {
         }
     }
 
+    /// A disconnect cancels a client whose iteration is waiting for the database. The cancelled lock is not a download
+    /// error: left in the status it would fail every checkpoint waiter of the next client.
+    @Test func aDisconnectWhileTheIterationWaitsForTheDatabaseLeavesNoDownloadError() async throws {
+        let session = MockHttpSession { _ in AsyncThrowingChannel() }
+
+        try await useDatabase(session) { db in
+            let writerHoldsTheLock = Signal()
+            let blocker = Task {
+                try await db.writeTransaction { _ in
+                    Task { await writerHoldsTheLock.complete() }
+                    Thread.sleep(forTimeInterval: 0.6)
+                }
+            }
+            await writerHoldsTheLock.await()
+            // The iteration's first control call queues behind the writer.
+            try await db.connect(connector: TestConnector(), options: ConnectOptions(retryDelay: 0.05))
+            try await sleepForSeconds(seconds: 0.1)
+
+            try await db.disconnect()
+            _ = try await blocker.value
+
+            #expect(db.currentStatus.downloadError == nil)
+        }
+    }
+
+    /// An error of an earlier client is gone when the next one starts.
+    @Test func aNewClientStartsWithoutTheDownloadErrorOfTheOneBefore() async throws {
+        let attempts = Mutex(0)
+        let session = MockHttpSession { _ in
+            if attempts.withLock({ $0 += 1; return $0 }) == 1 { throw URLError(.notConnectedToInternet) }
+            return AsyncThrowingChannel()
+        }
+
+        try await useDatabase(session) { db in
+            try await db.connect(connector: TestConnector(), options: ConnectOptions(retryDelay: 60))
+            try await waitUntil { db.currentStatus.downloadError != nil }
+            try await db.disconnect()
+            try await db.connect(connector: TestConnector(), options: ConnectOptions(retryDelay: 60))
+            await waitForStatus(db.currentStatus) { $0.connected }
+
+            #expect(db.currentStatus.downloadError == nil)
+        }
+    }
+
+    /// A silent response is replaced at once, not after the retry delay, and is not a download error.
+    @Test func restartsAStalledResponseWithoutTheRetryDelayOrAnError() async throws {
+        let observer = RecordingSyncObserver()
+        let session = MockHttpSession { _ in AsyncThrowingChannel() }
+
+        try await useDatabase(session) { db in
+            var options = ConnectOptions(retryDelay: 60)
+            options.diagnosticsObserver = observer
+            options.streamStallTimeout = 0.3
+            try await db.connect(connector: TestConnector(), options: options)
+            try await waitUntil { observer.started.count >= 2 }
+
+            #expect(observer.started[1].startedAfter == .streamStalled)
+            #expect(db.currentStatus.downloadError == nil)
+        }
+    }
+
     /// Connecting again while a connect is replacing the running client must leave exactly one client running.
     @Test func overlappingConnectsLeaveOneStreamOpen() async throws {
         let channels = PowerSync.Mutex<[AsyncThrowingChannel<Data, any Error>]>([])
