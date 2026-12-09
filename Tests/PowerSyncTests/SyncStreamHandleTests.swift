@@ -144,4 +144,36 @@ struct SyncStreamHandleTests {
         #expect(try await connectOnce(session: session).map(\.openStreams) == [2])
         withExtendedLifetime(ghost) {}
     }
+
+    @Test(arguments: [
+        ("h3", SyncStreamProtocol.h3), ("h2", .h2), ("http/1.1", .http11), ("H2", .h2),
+        ("h3-29", .other), ("spdy/3.1", .other),
+    ])
+    func mapsALPNNamesToTheClosedList(name: String, expected: SyncStreamProtocol) {
+        #expect(SyncStreamProtocol(networkProtocolName: name) == expected)
+    }
+
+    @Test func reportsNoProtocolWhenTheTransportNamesNone() {
+        #expect(SyncStreamProtocol(networkProtocolName: nil) == nil)
+        #expect(SyncStreamProtocol(networkProtocolName: "") == nil)
+    }
+
+    /// The task's metrics arrive after the request ended: the handle waits for them, but not for a transport that
+    /// never reports, and not beyond the timeout.
+    @Test func waitsForMetricsOnlyFromATransportThatReportsThem() async {
+        let silent = SyncStreamHandle()
+        #expect(await silent.protocolAfterClose(timeout: 5) == nil)
+
+        let late = SyncStreamHandle()
+        late.expectProtocolMetrics()
+        Task {
+            try? await sleepForSeconds(seconds: 0.1)
+            late.recordProtocol(.h3)
+        }
+        #expect(await late.protocolAfterClose(timeout: 5) == .h3)
+
+        let never = SyncStreamHandle()
+        never.expectProtocolMetrics()
+        #expect(await never.protocolAfterClose(timeout: 0.1) == nil)
+    }
 }

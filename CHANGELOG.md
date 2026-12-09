@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+* Hand out cached credentials only while their token has at least 60 seconds left (the JWT's `exp`, read from
+  the payload). The core refreshes a token while a stream is being read, but a connection that was cut or
+  frozen across the expiry reconnected with the expired token, was refused with a 401, and only then fetched
+  new credentials after the retry delay. The credentials are also read last when a stream is requested, with
+  nothing to await before the request is sent.
+* Close and restart a `/sync/stream` response that delivers no line, keepalives included, for
+  `ConnectOptions.streamStallTimeout` (default 60 seconds, three keepalive intervals; `0` turns it off). A path
+  that drops without closing the connection, as QUIC and a suspended app can, leaves the response open and silent
+  until the app notices much later. The iteration ends with `SyncStreamEndReason.streamStalled` and reconnects
+  through the normal path. Only the wait for the next line counts, not the time spent applying one.
+* `SyncStreamEnded.networkProtocol` (`SyncStreamProtocol`: `h3`, `h2`, `http/1.1`, `other`) reports the protocol
+  from `URLSessionTaskMetrics`, which a `URLSession` delivers when the request ends.
 * Close the `/sync/stream` response of every sync iteration explicitly, before the next iteration can start.
   An iteration ended by returning from its read loop and relied on task cancellation reaching the
   suspended reader, or on every reference to the response being dropped, to close the response. A transport

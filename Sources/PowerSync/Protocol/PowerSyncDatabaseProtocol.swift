@@ -143,6 +143,13 @@ public struct ConnectOptions: Sendable {
     /// Defaults to `nil`, in which case nothing is reported.
     public var diagnosticsObserver: (any SyncDiagnosticsObserver)? = nil
 
+    /// How long an established `/sync/stream` response may go without delivering a line before the client treats it as
+    /// dead, closes it and reconnects. The service sends a keepalive line about every 20 seconds, so a response that is
+    /// silent for three of those intervals is no longer connected to the service, whatever the transport says: a
+    /// path that dropped without closing the connection looks exactly like this. Defaults to `60` seconds; `0`
+    /// turns the check off.
+    public var streamStallTimeout: TimeInterval = 60
+
     /// Initializes a `ConnectOptions` instance with optional values.
     ///
     /// - Parameters:
