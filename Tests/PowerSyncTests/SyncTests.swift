@@ -955,7 +955,7 @@ class InMemorySyncIntegrationTests {
         try await useDatabase(session) { db in
             var options = ConnectOptions(retryDelay: 0.05)
             options.diagnosticsObserver = observer
-            options.streamStallTimeout = 0.3
+            options.streamStallTimeout = 1
             try await db.connect(connector: TestConnector(), options: options)
             try await waitUntil { observer.started.count >= 2 }
 
@@ -994,11 +994,11 @@ class InMemorySyncIntegrationTests {
         try await useDatabase(session) { db in
             var options = ConnectOptions(retryDelay: 0.05)
             options.diagnosticsObserver = observer
-            options.streamStallTimeout = 0.4
+            options.streamStallTimeout = 1
             try await db.connect(connector: TestConnector(), options: options)
             try await waitUntil { observer.started.count == 1 }
-            for _ in 0..<8 {
-                try await sleepForSeconds(seconds: 0.15)
+            for _ in 0..<6 {
+                try await sleepForSeconds(seconds: 0.4)
                 try await channel.pushLine(.keepAlive(tokenExpiresIn: 4000))
             }
 
@@ -1016,16 +1016,16 @@ class InMemorySyncIntegrationTests {
         try await useDatabase(session) { db in
             var options = ConnectOptions(retryDelay: 0.05)
             options.diagnosticsObserver = observer
-            options.streamStallTimeout = 0.4
+            options.streamStallTimeout = 1
             try await db.connect(connector: TestConnector(), options: options)
             try await waitUntil { observer.started.count == 1 }
             // A write transaction held for longer than the timeout keeps the client from applying a line it has
             // already read.
-            let blocker = Task { try await db.writeTransaction { _ in Thread.sleep(forTimeInterval: 0.7) } }
+            let blocker = Task { try await db.writeTransaction { _ in Thread.sleep(forTimeInterval: 1.5) } }
             try await sleepForSeconds(seconds: 0.05)
             try await channel.pushLine(.keepAlive(tokenExpiresIn: 4000))
             _ = try await blocker.value
-            try await sleepForSeconds(seconds: 0.15)
+            try await sleepForSeconds(seconds: 0.3)
 
             #expect(observer.ended.isEmpty)
         }
@@ -1130,7 +1130,7 @@ class InMemorySyncIntegrationTests {
         try await useDatabase(session) { db in
             var options = ConnectOptions(retryDelay: 60)
             options.diagnosticsObserver = observer
-            options.streamStallTimeout = 0.3
+            options.streamStallTimeout = 1
             try await db.connect(connector: TestConnector(), options: options)
             try await waitUntil { observer.started.count >= 2 }
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* `ConnectOptions.streamStallTimeout` below 1 second (and above 0) is raised to 1 second: a limit that rounded to
+  zero made the watch loop without sleeping.
 * Tell the core the iteration is over when it ends with an error too. A failure, or a disconnect that landed in the
   middle of a line, threw out of the iteration without the `stop` the normal ending sends, so the status kept
   reporting the connection as established: `connected` stayed `true` after `disconnect()`, and code that waits for

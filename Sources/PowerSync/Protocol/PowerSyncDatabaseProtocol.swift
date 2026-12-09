@@ -147,7 +147,7 @@ public struct ConnectOptions: Sendable {
     /// dead, closes it and reconnects. The service sends a keepalive line about every 20 seconds, so a response that is
     /// silent for three of those intervals is no longer connected to the service, whatever the transport says: a
     /// path that dropped without closing the connection looks exactly like this. Defaults to `60` seconds; `0`
-    /// turns the check off.
+    /// turns the check off, and a positive value below `1` second is raised to `1`.
     public var streamStallTimeout: TimeInterval = 60
 
     /// Initializes a `ConnectOptions` instance with optional values.
