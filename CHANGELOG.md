@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Tell the core the iteration is over when it ends with an error too. A failure, or a disconnect that landed in the
+  middle of a line, threw out of the iteration without the `stop` the normal ending sends, so the status kept
+  reporting the connection as established: `connected` stayed `true` after `disconnect()`, and code that waits for
+  it to clear waited for ever.
 * Hand out cached credentials only while their token has at least 60 seconds left (the JWT's `exp`, read from
   the payload). The core refreshes a token while a stream is being read, but a connection that was cut or
   frozen across the expiry reconnected with the expired token, was refused with a 401, and only then fetched

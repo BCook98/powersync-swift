@@ -1056,6 +1056,53 @@ class InMemorySyncIntegrationTests {
         }
     }
 
+    /// A response that ends in the middle of a line fails the iteration. The core is told it is over, so the status no
+    /// longer says connected while the client waits to retry.
+    @Test func aFailedIterationLeavesTheStatusDisconnected() async throws {
+        let channel = AsyncThrowingChannel<Data, any Error>()
+        let session = MockHttpSession { _ in channel }
+
+        try await useDatabase(session) { db in
+            try await db.connect(connector: TestConnector(), options: ConnectOptions(retryDelay: 60))
+            await waitForStatus(db.currentStatus) { $0.connected }
+
+            await channel.send(Data(#"{"token_exp"#.utf8))
+            channel.finish()
+
+            await waitForStatus(db.currentStatus, timeout: 10) { $0.downloadError != nil }
+            await waitForStatus(db.currentStatus, timeout: 10) { !$0.connected }
+        }
+    }
+
+    /// A disconnect that lands while the iteration is applying a line throws out of the iteration. The core is still told
+    /// it is over, so `disconnect()` leaves the status disconnected.
+    @Test func aDisconnectWhileALineIsBeingAppliedLeavesTheStatusDisconnected() async throws {
+        let channel = AsyncThrowingChannel<Data, any Error>()
+        let session = MockHttpSession { _ in channel }
+
+        try await useDatabase(session) { db in
+            try await db.connect(connector: TestConnector(), options: ConnectOptions(retryDelay: 60))
+            await waitForStatus(db.currentStatus) { $0.connected }
+
+            let writerHoldsTheLock = Signal()
+            let blocker = Task {
+                try await db.writeTransaction { _ in
+                    Task { await writerHoldsTheLock.complete() }
+                    Thread.sleep(forTimeInterval: 0.5)
+                }
+            }
+            await writerHoldsTheLock.await()
+            // The iteration reads this line and then queues behind the writer to apply it.
+            try await channel.pushLine(.keepAlive(tokenExpiresIn: 4000))
+            try await sleepForSeconds(seconds: 0.1)
+
+            try await db.disconnect()
+            _ = try await blocker.value
+
+            await waitForStatus(db.currentStatus, timeout: 10) { !$0.connected && !$0.connecting }
+        }
+    }
+
     /// An error of an earlier client is gone when the next one starts.
     @Test func aNewClientStartsWithoutTheDownloadErrorOfTheOneBefore() async throws {
         let attempts = Mutex(0)
@@ -3478,12 +3525,31 @@ func expectUserCount(_ db: PowerSyncDatabaseProtocol, _ amount: Int32) async thr
     try #require(users.count == amount)
 }
 
-func waitForStatus(_ status: SyncStatus, predicate: @Sendable (borrowing SyncStatusData) -> Bool) async {
+/// Waits for the status to satisfy `predicate`; records an issue, instead of waiting for ever, when it doesn't within
+/// `timeout` seconds.
+func waitForStatus(
+    _ status: SyncStatus,
+    timeout: TimeInterval = 30,
+    sourceLocation: SourceLocation = #_sourceLocation,
+    predicate: @escaping @Sendable (borrowing SyncStatusData) -> Bool
+) async {
     if predicate(status) {
         return
     }
 
-    let _ = await status.asFlow().first(where: predicate)
+    let met = await withTaskGroup(of: Bool.self) { group in
+        group.addTask { await status.asFlow().first(where: predicate) != nil }
+        group.addTask {
+            try? await sleepForSeconds(seconds: timeout)
+            return false
+        }
+        let first = await group.next() ?? false
+        group.cancelAll()
+        return first
+    }
+    if !met {
+        Issue.record("Timed out after \(timeout) s waiting for the sync status", sourceLocation: sourceLocation)
+    }
 }
 
 func waitUntil(attempts: Int = 100, _ predicate: @escaping @Sendable () -> Bool) async throws {
