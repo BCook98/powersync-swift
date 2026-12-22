@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* Remove the `PowerSyncGRDB` product, its target and tests, the GRDB demo and the GRDB.swift package dependency.
+  Nothing in the `PowerSync` and `PowerSyncDynamic` products used GRDB; consumers no longer fetch or resolve it.
+* Tests for the database group's reference count across `close()`: one instance closing keeps the group for the
+  others, the last close forgets it, and an instance opened after that starts a new group without the
+  `Multiple PowerSync instances` warning.
 * `ConnectOptions.streamStallTimeout` below 1 second (and above 0) is raised to 1 second: a limit that rounded to
   zero made the watch loop without sleeping.
 * Tell the core the iteration is over when it ends with an error too. A failure, or a disconnect that landed in the
