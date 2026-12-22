@@ -10,19 +10,16 @@ This is the PowerSync SDK for Swift clients. The SDK reference is available [her
 
 ## Available Products
 
-The SDK provides two main products:
+The SDK provides these products:
 
 - **PowerSync**: Core SDK with SQLite support for data synchronization.
 - **PowerSyncDynamic**: Forced dynamically linked version of `PowerSync` - useful for XCode previews.
-- **PowerSyncGRDB [ALPHA]**: GRDB integration allowing PowerSync to work with GRDB databases. This product is currently in an alpha release.
 
 ## Demo Apps / Example Projects
 
 The easiest way to test the PowerSync Swift SDK is to run our demo application.
 
 - [Demos/PowerSyncExample](./Demos/PowerSyncExample/README.md): A simple to-do list application demonstrating the use of the PowerSync Swift SDK using a Supabase connector.
-
-- [Demos/GRDBDemo](./Demos/GRDBDemo/README.md): A simple to-do list application demonstrating the use of the PowerSync Swift SDK using a Supabase connector and GRDB connections.
 
 - [Demos/SwiftEncryptionDemo](./Demos/SwiftEncryptionDemo/README.md): A simple app opening an encrypted local PowerSync database.
 
@@ -44,11 +41,6 @@ Add
                 ...
                 .product(
                     name: "PowerSync",
-                    package: "powersync-swift"
-                ),
-                // Optional: Add if using GRDB
-                .product(
-                    name: "PowerSyncGRDB",
                     package: "powersync-swift"
                 )
             ]
@@ -84,42 +76,6 @@ let powerSync = PowerSyncDatabase(
     logger: DefaultLogger(minSeverity: .debug)
 )
 ```
-
-### GRDB Integration
-
-If you're using [GRDB.swift](https://github.com/groue/GRDB.swift) by [Gwendal Roué](https://github.com/groue), you can integrate PowerSync with your existing database. Special thanks to Gwendal for their help in developing this integration.
-
-**⚠️ Note:** The GRDB integration is currently in **alpha** release and the API may change significantly. While functional, it should be used with caution in production environments.
-
-```swift
-import PowerSync
-import PowerSyncGRDB
-import GRDB
-
-// Configure GRDB with PowerSync support
-var config = Configuration()
-try config.configurePowerSync(schema: mySchema)
-
-// Create database with PowerSync enabled
-let dbPool = try DatabasePool(
-    path: dbPath,
-    configuration: config
-)
-
-let powerSync = try openPowerSyncWithGRDB(
-    pool: dbPool,
-    schema: mySchema,
-    identifier: "app-db.sqlite"
-)
-```
-
-Feel free to use the `DatabasePool` for view logic and the `PowerSyncDatabase` for PowerSync operations.
-
-#### Limitations
-
-- Updating the PowerSync schema, with `updateSchema`, is not currently fully supported with GRDB connections.
-- This integration currently requires statically linking PowerSync and GRDB.
-- This implementation requires defining the PowerSync Schema and GRDB data types. This results in some duplication.
 
 ## Attachments
 

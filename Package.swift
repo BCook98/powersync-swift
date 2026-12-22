@@ -53,14 +53,9 @@ let package = Package(
             // Dynamic linking is particularly important for XCode previews.
             type: .dynamic,
             targets: ["PowerSync"]
-        ),
-        .library(
-            name: "PowerSyncGRDB",
-            targets: ["PowerSyncGRDB"]
         )
     ],
     dependencies: conditionalDependencies + [
-        .package(url: "https://github.com/groue/GRDB.swift.git", from: "7.11.0"),
         .package(url: "https://github.com/powersync-ja/CSQLite.git", exact: "3.51.2"),
         .package(url: "https://github.com/apple/swift-async-algorithms.git", from: "1.1.0"),
         .package(url: "https://github.com/apple/swift-collections.git", from: "1.4.0")
@@ -84,13 +79,6 @@ let package = Package(
                 .product(name: "PowerSyncSQLiteCore", package: corePackageName),
             ],
         ),
-        .target(
-            name: "PowerSyncGRDB",
-            dependencies: [
-                .target(name: "PowerSync"),
-                .product(name: "GRDB", package: "GRDB.swift")
-            ]
-        ),
         .executableTarget(
             name: "CustomCheckpointDemo",
             dependencies: [
@@ -101,10 +89,6 @@ let package = Package(
         .testTarget(
             name: "PowerSyncTests",
             dependencies: ["PowerSync"]
-        ),
-        .testTarget(
-            name: "PowerSyncGRDBTests",
-            dependencies: ["PowerSync", "PowerSyncGRDB"]
         )
     ] + conditionalTargets
 )
